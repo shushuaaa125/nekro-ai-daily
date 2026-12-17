@@ -14,7 +14,7 @@ plugin = NekroPlugin(
         "每日抓取 AI 厂商官方新模型/技术动态，对照腾讯研究院 AI 速递，"
         "输出带来源与置信度的中文日报。"
     ),
-    version="1.0.2",
+    version="1.1.0",
     author="shushu",
     url="",
     webui_path="/panel",
@@ -68,6 +68,32 @@ class AIDailyConfig(ConfigBase):
         description="0-59。",
         ge=0,
         le=59,
+    )
+    ALERT_ENABLED: bool = Field(
+        default=True,
+        title="启用突发快讯检查",
+        description="每隔一段时间只检查官方来源的新条目；只有新模型/大版本/重大能力/价格变动类才推快讯。日报仍保持一天一次。",
+    )
+    ALERT_INTERVAL_MINUTES: int = Field(
+        default=60,
+        title="快讯检查间隔（分钟）",
+        description="使用独立水位线，不改变日报的抓取时间与去重；建议 30–60 分钟。",
+        ge=15,
+        le=360,
+    )
+    ALERT_QUIET_START: int = Field(
+        default=23,
+        title="快讯静默开始（时）",
+        description="Asia/Shanghai 本地时间；23:00 到次日静默结束前不推快讯。",
+        ge=0,
+        le=23,
+    )
+    ALERT_QUIET_END: int = Field(
+        default=7,
+        title="快讯静默结束（时）",
+        description="Asia/Shanghai 本地时间；静默期间照常抓取日报，只是不推快讯。",
+        ge=0,
+        le=23,
     )
     LOOKBACK_HOURS: int = Field(
         default=48,

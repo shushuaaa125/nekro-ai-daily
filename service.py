@@ -18,6 +18,7 @@ from .plugin import get_config, plugin
 from .sources import TZ
 
 _RUN_LOCK = asyncio.Lock()
+_ALERT_LOCK = asyncio.Lock()
 _LOOP_TASK: asyncio.Task | None = None
 
 
@@ -486,6 +487,235 @@ async def run_weekly_once(push: bool = False, trigger: str = "manual") -> Dict[s
             raise
 
 
+ALERT_PROMPT = """你是严谨的中文 AI 快讯编辑。下面是从厂家官网 / 官方 RSS / 官方更新日志刚抓到的官方条目（不是传闻，不是普通评测）。
+请只挑出值得立即通知读者的高信号事件，最多 3 条；宁缺毋滥，没有就返回空数组。
+
+只有以下四类才可入选：
+- new_model：全新模型、全新模型系列首次发布，或官方开启新模型内测
+- major_version：现有模型的大版本升级
+- major_capability：重大能力或重要功能上线（不是小优化）
+- price_change：API 定价、订阅或计费变化
+
+普通研究博客、评测、观点、招聘、活动、小修小补、没有明确新模型/重大能力/价格变化的内容都不要选。
+严格只依据候选的标题和摘要，不要编造数字、链接或事实；不要选“传闻/据悉/爆料”类。
+
+只能填这些 event_type 英文枚举值。每条必须给 ref，并在候选里存在；不能重复 ref。
+title 用简短中文标题（≤34字）；summary 用一句话说明发生了什么、为什么重要（≤85字）。
+严格输出 JSON（不要 Markdown 代码块、不要解释）：
+{"items": [{"ref": "O1", "event_type": "new_model", "title": "短标题", "summary": "快讯摘要"}]}
+
+===== 候选官方条目 =====
+"""
+
+
+def _alert_quiet(now: datetime, cfg: Any) -> bool:
+    start = int(getattr(cfg, "ALERT_QUIET_START", 23) or 0)
+    end = int(getattr(cfg, "ALERT_QUIET_END", 7) or 0)
+    if start == end:
+        return False
+    h = now.hour
+    return start <= h < end if start < end else (h >= start or h < end)
+
+
+def _alert_candidate_block(candidates: List[Dict[str, Any]]) -> str:
+    lines: List[str] = []
+    for it in candidates:
+        lines.append(
+            f"[{it.get('ref')}] {it.get('vendor_hint') or '未知厂家'} | {it.get('source_name') or '官方'} | "
+            f"{it.get('title') or ''} | {str(it.get('published') or '')[:19]} | {it.get('url') or ''}\n"
+            f"摘要：{report_mod._short(it.get('summary') or '', 700)}"
+        )
+    return "\n\n".join(lines)
+
+
+async def _select_alert_items(cfg: Any, candidates: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], str]:
+    prompt = ALERT_PROMPT + _alert_candidate_block(candidates)
+    raw_json, group_name = await asyncio.wait_for(report_mod.call_llm(prompt, cfg), timeout=180)
+    data = report_mod._extract_json(raw_json)
+    by_ref = {str(c.get("ref")): c for c in candidates}
+    chosen: List[Dict[str, Any]] = []
+    used_refs: set[str] = set()
+    for raw in data.get("items") or []:
+        if not isinstance(raw, dict):
+            continue
+        ref = str(raw.get("ref") or "").strip().strip("[]")
+        cand = by_ref.get(ref)
+        if cand is None or ref in used_refs:
+            continue
+        event_type = report_mod.normalize_event_type(raw.get("event_type"))
+        if not event_type:
+            continue
+        title = report_mod._short(raw.get("title") or cand.get("title") or "", 80)
+        summary = report_mod._short(raw.get("summary") or cand.get("summary") or "", 170)
+        if not title or not summary:
+            continue
+        used_refs.add(ref)
+        chosen.append(
+            {
+                "bucket": "new_model" if event_type == "new_model" else "upgrade" if event_type == "major_version" else "official_tech",
+                "event_type": event_type,
+                "vendor": report_mod._short(cand.get("vendor_hint") or "官方", 40),
+                "model_name": title,
+                "what_it_does": summary,
+                "improvements": [],
+                "official_refs": [ref],
+                "official_sources": [
+                    {
+                        "ref": ref,
+                        "source_name": cand.get("source_name") or "官方",
+                        "title": cand.get("title") or "",
+                        "url": cand.get("url") or "",
+                        "published": cand.get("published") or "",
+                    }
+                ],
+                "tencent_quote": "",
+                "tencent_match": False,
+                "confidence": "official",
+                "confidence_label": "官方一手 · 高",
+            }
+        )
+        if len(chosen) >= 3:
+            break
+    return chosen, group_name
+
+
+def _render_alert_text(report: Dict[str, Any]) -> str:
+    gdt = datetime.fromisoformat(str(report.get("generated_at") or ""))
+    lines = [f"⚡ {report.get('report_title') or 'AI 前沿速递 · 快讯'}", f"{gdt:%m-%d %H:%M} · 官方来源"]
+    for idx, it in enumerate(report.get("items") or [], 1):
+        label = report_mod.EVENT_LABELS.get(str(it.get("event_type") or ""), "")
+        lines.append("")
+        lines.append(
+            f"{idx}. " + (f"【{label}】" if label else "") + f"{it.get('vendor') or '官方'} · {it.get('model_name') or ''}"
+        )
+        if it.get("what_it_does"):
+            lines.append(f"   {it['what_it_does']}")
+        for s in (it.get("official_sources") or [])[:1]:
+            lines.append(f"   官方：{s.get('source_name') or '官方'} · {s.get('url') or ''}")
+    lines.append("")
+    lines.append("说明：官方来源快讯，尚未与腾讯研究院交叉确认。")
+    return "\n".join(lines).strip()
+
+
+async def check_alerts_once(cfg: Any = None, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Check official increments since the last alert scan and push only high-signal items.
+
+    This uses its own watermark/check state and never changes the daily reporter's
+    last_success_ts or seen.json. Daily and weekly scheduling stay unchanged.
+    """
+    async with _ALERT_LOCK:
+        cfg = cfg or get_config()
+        now = now or datetime.now(TZ)
+        now_ts = now.timestamp()
+        state = store.load_state()
+        state["last_alert_attempt_ts"] = now_ts
+        store.save_state(state)
+        try:
+            last_scan = float(state.get("last_alert_scan_ts") or 0)
+            daily_ts = float(state.get("last_success_ts") or 0)
+            since_ts = max(last_scan, daily_ts)
+            if since_ts:
+                since = datetime.fromtimestamp(since_ts, TZ)
+            else:
+                since = now - timedelta(hours=int(getattr(cfg, "LOOKBACK_HOURS", 48) or 48))
+            official = await sources.collect_official(cfg, now, since=since)
+            seen_urls = store.load_seen().get("urls") or {}
+            alert_state = store.load_alert_state()
+            checked = alert_state["checked"]
+            candidates: List[Dict[str, Any]] = []
+            for i, it in enumerate(official, 1):
+                key = store.official_fingerprint(it.get("url"), it.get("title"))
+                if not key or key in seen_urls or key in checked:
+                    continue
+                c = dict(it)
+                c["ref"] = str(c.get("ref") or f"O{i}")
+                candidates.append(c)
+
+            if not candidates:
+                state = store.load_state()
+                state.update(
+                    last_alert_scan_ts=now_ts,
+                    last_alert_error="",
+                    last_alert_checked_at=now.isoformat(),
+                )
+                store.save_state(state)
+                return {"ok": True, "candidates": 0, "alerts": 0, "errors": []}
+
+            alerts, group_name = await _select_alert_items(cfg, candidates)
+            alert_state = store.load_alert_state()
+            checked = alert_state["checked"]
+            for c in candidates:
+                key = store.official_fingerprint(c.get("url"), c.get("title"))
+                if key:
+                    checked[key] = now.isoformat()
+            report: Optional[Dict[str, Any]] = None
+            push_errors: List[str] = []
+            if alerts:
+                label = report_mod.EVENT_LABELS.get(str(alerts[0].get("event_type") or ""), "")
+                headline = alerts[0]["model_name"] if len(alerts) == 1 else f"{len(alerts)} 条官方新动态"
+                if label and len(alerts) == 1:
+                    headline = f"{label}｜{headline}"
+                report = {
+                    "ok": True,
+                    "report_type": "alert",
+                    "date": now.date().isoformat(),
+                    "report_title": f"AI 前沿速递 · 快讯 · {now:%Y-%m-%d %H:%M}",
+                    "generated_at": now.isoformat(),
+                    "trigger": "alert",
+                    "model_group": group_name,
+                    "headline": report_mod._short(headline, 62),
+                    "overview": f"官方来源刚发布 · {now:%m-%d %H:%M} · 尚未与腾讯研究院 AI 速递对照",
+                    "items": alerts,
+                    "official": candidates,
+                    "tencent_only": [],
+                    "unverified": [],
+                }
+                report["text"] = _render_alert_text(report)
+                try:
+                    card_paths = card_mod.render_cards(report, store.data_dir())
+                    report["card_files"] = [str(p.relative_to(store.data_dir())) for p in card_paths]
+                    report["card_file"] = report["card_files"][0] if report["card_files"] else ""
+                except Exception as exc:  # noqa: BLE001
+                    push_errors.append(f"card: {type(exc).__name__}: {exc}")
+                store.save_alert_report(report)
+                keys = chat_keys(cfg, "daily")
+                push_errors.extend(await push_report(report, cfg, keys=keys))
+                if not push_errors:
+                    for it in alerts:
+                        for s in it.get("official_sources") or []:
+                            key = store.official_fingerprint(s.get("url"), s.get("title"))
+                            if key:
+                                alert_state["sent"][key] = now.isoformat()
+
+            store.save_alert_state(alert_state)
+            state = store.load_state()
+            state.update(
+                last_alert_scan_ts=now_ts,
+                last_alert_checked_at=now.isoformat(),
+                last_alert_error="; ".join(push_errors)[:600],
+            )
+            if report is not None and not push_errors:
+                state["last_alert_sent_ts"] = now_ts
+                state["last_alert_titles"] = [it.get("model_name") or "" for it in report.get("items") or []][:3]
+            store.save_state(state)
+            plugin.logger.info(
+                f"[ai_daily] 快讯检查：候选 {len(candidates)}，选中 {len(alerts)}，发送错误 {len(push_errors)}"
+            )
+            return {
+                "ok": not bool(push_errors),
+                "candidates": len(candidates),
+                "alerts": len(alerts),
+                "errors": push_errors,
+                "titles": [it.get("model_name") for it in alerts],
+            }
+        except Exception as exc:  # noqa: BLE001
+            state = store.load_state()
+            state.update(last_alert_attempt_ts=now_ts, last_alert_error=f"{type(exc).__name__}: {exc}"[:600])
+            store.save_state(state)
+            plugin.logger.warning(f"[ai_daily] 快讯检查异常: {type(exc).__name__}: {exc}")
+            return {"ok": False, "candidates": 0, "alerts": 0, "errors": [f"{type(exc).__name__}: {exc}"], "titles": []}
+
+
 async def daily_loop() -> None:
     """Check every five minutes; run once after the configured local time."""
     await asyncio.sleep(20)
@@ -504,6 +734,20 @@ async def daily_loop() -> None:
                     and (not last_fail or time.time() - last_fail >= 1800)
                 ):
                     await run_once(push=bool(cfg.AUTO_PUSH), trigger="auto")
+            if (
+                cfg.ENABLED
+                and bool(getattr(cfg, "ALERT_ENABLED", False))
+                and bool(getattr(plugin, "is_enabled", False))
+            ):
+                now = datetime.now(TZ)
+                state = store.load_state()
+                interval = max(15, int(getattr(cfg, "ALERT_INTERVAL_MINUTES", 60) or 60)) * 60
+                last_attempt = float(state.get("last_alert_attempt_ts") or 0)
+                if (
+                    (not last_attempt or time.time() - last_attempt >= interval)
+                    and not _alert_quiet(now, cfg)
+                ):
+                    await check_alerts_once(cfg=cfg, now=now)
             if (
                 cfg.ENABLED
                 and bool(getattr(cfg, "WEEKLY_ENABLED", False))

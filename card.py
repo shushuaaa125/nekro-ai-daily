@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 W = 1080
 M = 46
@@ -31,6 +31,12 @@ SOFT = {
     "official": "#1D2C3D",
     "reference": "#332A1B",
     "other": "#242E32",
+}
+EVENT_STYLES = {
+    "new_model": ("新模型", "#8DB3DF", "#1D2C3D"),
+    "major_version": ("大版本", "#B7A1E3", "#2A2440"),
+    "major_capability": ("重大能力", "#7BC7A6", "#1C322B"),
+    "price_change": ("价格变动", "#D2AD70", "#332A1B"),
 }
 FONT_DIR = Path(__file__).with_name("fonts")
 
@@ -271,7 +277,13 @@ def _draw_hero(draw: ImageDraw.ImageDraw, y: int, report: Dict[str, Any]) -> int
     cy = y + pad
     draw.text(
         (x0 + pad, cy),
-        "本 周 焦 点" if str(report.get("report_type") or "") == "weekly" else "今 日 焦 点",
+        (
+            "本 周 焦 点"
+            if str(report.get("report_type") or "") == "weekly"
+            else "官 方 快 讯"
+            if str(report.get("report_type") or "") == "alert"
+            else "今 日 焦 点"
+        ),
         font=_font(17, True),
         fill="#C7A36A",
     )
@@ -286,7 +298,29 @@ def _draw_hero(draw: ImageDraw.ImageDraw, y: int, report: Dict[str, Any]) -> int
     return y + h + 18
 
 
-def _draw_item(draw: ImageDraw.ImageDraw, y: int, item: Dict[str, Any], idx: int) -> int:
+def _event_stamp(label: str, fg: str, bg: str) -> Image.Image:
+    """Make a slightly tilted double-frame ink stamp."""
+    f = _font(21, True)
+    probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    tw = probe.textlength(label, font=f)
+    cw, ch, pad = int(tw) + 38, 44, 7
+    layer = Image.new("RGBA", (cw + pad * 2, ch + pad * 2), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    fg_rgb = ImageColor.getrgb(fg)
+    bg_rgb = ImageColor.getrgb(bg)
+    d.rounded_rectangle(
+        (pad, pad, pad + cw - 1, pad + ch - 1), radius=6,
+        fill=bg_rgb + (190,), outline=fg_rgb + (245,), width=3,
+    )
+    d.rounded_rectangle(
+        (pad + 5, pad + 5, pad + cw - 6, pad + ch - 6), radius=3,
+        outline=fg_rgb + (170,), width=1,
+    )
+    d.text((pad + cw / 2, pad + ch / 2 - 1), label, font=f, fill=fg_rgb + (255,), anchor="mm")
+    return layer.rotate(-8, resample=Image.BICUBIC, expand=True)
+
+
+def _draw_item(img: Image.Image, draw: ImageDraw.ImageDraw, y: int, item: Dict[str, Any], idx: int) -> int:
     x0, x1 = M, W - M
     pad = 30
     inner = x1 - x0 - pad * 2 - 14
@@ -340,10 +374,19 @@ def _draw_item(draw: ImageDraw.ImageDraw, y: int, item: Dict[str, Any], idx: int
     bw = draw.textlength(label, font=f_badge) + 28
     draw.rounded_rectangle((x0 + pad, cy, x0 + pad + bw, cy + 32), radius=16, fill=soft)
     draw.text((x0 + pad + 14, cy + 1), label, font=f_badge, fill=accent)
+    # tilted double-frame event stamp at the top-right corner; index stays beside it.
+    right = x1 - pad
+    event_style = EVENT_STYLES.get(str(item.get("event_type") or ""))
+    if event_style:
+        event_label, event_fg, event_bg = event_style
+        stamp = _event_stamp(event_label, event_fg, event_bg)
+        stamp_x = right - stamp.width + 6
+        img.paste(stamp, (stamp_x, cy - 9), stamp)
+        right = stamp_x - 2
     # index at right
     idx_text = f"{idx:02d}"
     iw = draw.textlength(idx_text, font=_font(21, True))
-    draw.text((x1 - pad - iw, cy + 1), idx_text, font=_font(21, True), fill="#4A5A5F")
+    draw.text((right - iw, cy + 1), idx_text, font=_font(21, True), fill="#4A5A5F")
     cy += 34 + 10
     for ln in tl:
         draw.text((x0 + pad, cy), ln, font=f_title, fill=INK)
@@ -480,6 +523,7 @@ def render_cards(report: Dict[str, Any], data_dir: Path) -> List[Path]:
     img = Image.new("RGB", (W, 9000), BG)
     draw = ImageDraw.Draw(img)
     is_weekly = str(report.get("report_type") or "") == "weekly"
+    is_alert = str(report.get("report_type") or "") == "alert"
 
     # ---------- header ----------
     header_h = 286
@@ -497,11 +541,22 @@ def render_cards(report: Dict[str, Any], data_dir: Path) -> List[Path]:
     draw.ellipse((W - 145, 140, W - 85, 200), fill="#9D7E4C")
     draw.text(
         (M, 52),
-        "AI FRONTIER BRIEF  /  WEEKLY" if is_weekly else "AI FRONTIER BRIEF  /  DAILY",
+        (
+            "AI FRONTIER BRIEF  /  WEEKLY"
+            if is_weekly
+            else "AI FRONTIER BRIEF  /  ALERT"
+            if is_alert
+            else "AI FRONTIER BRIEF  /  DAILY"
+        ),
         font=_font(19, True),
         fill="#7A9695",
     )
-    draw.text((M, 88), "AI 前沿速递 · 周报" if is_weekly else "AI 前沿速递", font=_font(64, True), fill="#DCE6DF")
+    draw.text(
+        (M, 88),
+        "AI 前沿速递 · 周报" if is_weekly else "AI 前沿速递 · 快讯" if is_alert else "AI 前沿速递",
+        font=_font(64, True),
+        fill="#DCE6DF",
+    )
     date_str = str(report.get("date") or "")
     updated_suffix = ""
     try:
@@ -524,6 +579,8 @@ def render_cards(report: Dict[str, Any], data_dir: Path) -> List[Path]:
     subtitle = (
         "一周回顾 / 按模型厂商分组 / 腾讯研究院对照"
         if is_weekly
+        else "官方刚发布 · 快讯 · 尚未与腾讯研究院对照"
+        if is_alert
         else "新模型 / 能力升级 / 厂商官方发布  ×  腾讯研究院 AI 速递对照"
     )
     draw.text((M + 4, 228), subtitle, font=_font(18), fill="#7F9A98")
@@ -550,7 +607,7 @@ def render_cards(report: Dict[str, Any], data_dir: Path) -> List[Path]:
     for group in _group_by_vendor(items):
         y = _draw_vendor_header(img, draw, y, group)
         for i in group["items"]:
-            y = _draw_item(draw, y, i, idx); idx += 1
+            y = _draw_item(img, draw, y, i, idx); idx += 1
             breaks.append(y)
 
     if report.get("tencent_only"):
@@ -585,11 +642,14 @@ def render_cards(report: Dict[str, Any], data_dir: Path) -> List[Path]:
         page = Image.new("RGB", (W, content.height + footer.height), BG)
         page.paste(content, (0, 0))
         page.paste(footer, (0, content.height))
-        path = out_dir / f"ai_daily_{report.get('date') or 'unknown'}_{stamp}_p{i}.png"
+        prefix = "ai_daily_alert" if is_alert else "ai_daily"
+        path = out_dir / f"{prefix}_{report.get('date') or 'unknown'}_{stamp}_p{i}.png"
         page.save(path, "PNG", optimize=True)
         paths.append(path)
         try:
-            if i == 1:
+            if i == 1 and is_alert:
+                page.save(out_dir / "latest_alert_card.png", "PNG", optimize=True)
+            elif i == 1:
                 page.save(out_dir / "latest_card.png", "PNG", optimize=True)
         except Exception:
             pass

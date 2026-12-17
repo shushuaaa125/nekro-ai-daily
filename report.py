@@ -26,6 +26,7 @@ PROMPT = """今天是 {date}（Asia/Shanghai）。请把下面「官方来源」
 6. 最多 8 条 items（优先 new_model / upgrade，其次 official_tech），tencent_only 最多 4 条，unverified 最多 3 条。没有就返回空数组。
 7. 每个条目用简洁中文；what_it_does ≤ 90 字；每条 improvements ≤ 60 字（最多 4 条）。
 8. 在 tencent_only 与 unverified 中，挑出真正有信息量、值得继续跟进的一两条（不要全标），给 attention=true，并在 attention_reason 用一句话说明关注理由（≤45字，注明仍待核实）；其余 attention=false。标 attention 不等于已证实。
+9. 每条 items 必须给 event_type：new_model=全新模型或模型系列首次发布；major_version=现有模型的大版本升级；major_capability=重大能力或重要功能上线；price_change=API 定价、订阅或计费变化；null=普通更新/不符合。只填英文枚举值或 null，不要给普通更新硬贴章，没有把握就填 null。
 
 严格输出 JSON 结构：
 {{
@@ -34,6 +35,7 @@ PROMPT = """今天是 {date}（Asia/Shanghai）。请把下面「官方来源」
   "items": [
     {{
       "bucket": "new_model | upgrade | official_tech",
+      "event_type": "new_model | major_version | major_capability | price_change | null",
       "vendor": "厂家/机构",
       "model_name": "模型名或公告主题",
       "what_it_does": "能做什么",
@@ -67,6 +69,28 @@ def _short(s: Any, n: int) -> str:
 
 def _norm(s: Any) -> str:
     return re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", str(s or "").lower())
+
+
+EVENT_LABELS: Dict[str, str] = {
+    "new_model": "新模型",
+    "major_version": "大版本",
+    "major_capability": "重大能力",
+    "price_change": "价格变动",
+}
+_EVENT_ALIASES = {
+    **{k: k for k in EVENT_LABELS},
+    **{v: k for k, v in EVENT_LABELS.items()},
+    "new model": "new_model",
+    "major version": "major_version",
+    "major capability": "major_capability",
+    "price change": "price_change",
+    "api_price": "price_change",
+}
+
+
+def normalize_event_type(value: Any) -> str:
+    s = str(value or "").strip()
+    return _EVENT_ALIASES.get(s.lower(), _EVENT_ALIASES.get(s, ""))
 
 
 def _truthy(s: Any) -> bool:
@@ -183,9 +207,13 @@ def validate_report(data: Dict[str, Any], official: List[Dict[str, Any]], tencen
                 # An item with neither an official ref nor a Tencent hit is
                 # ungrounded; don't put it in the trusted items list.
                 continue
+        event_type = normalize_event_type(raw.get("event_type"))
+        if not event_type and bucket == "new_model":
+            event_type = "new_model"
         items.append(
             {
                 "bucket": bucket,
+                "event_type": event_type,
                 "vendor": vendor,
                 "model_name": model_name,
                 "what_it_does": what,
@@ -289,7 +317,9 @@ def render_report(report: Dict[str, Any], date: str, official: List[Dict[str, An
     lines.append("")
 
     def add_item(idx: int, it: Dict[str, Any], label: str) -> None:
-        lines.append(f"{idx}. 【{label}】{it.get('vendor') or '未知'} · {it.get('model_name') or '未命名'}")
+        event_label = EVENT_LABELS.get(str(it.get("event_type") or ""))
+        event_mark = f"〔{event_label}〕" if event_label else ""
+        lines.append(f"{idx}. 【{label}】{event_mark}{it.get('vendor') or '未知'} · {it.get('model_name') or '未命名'}")
         if it.get("what_it_does"):
             lines.append(f"   能做什么：{it['what_it_does']}")
         if it.get("improvements"):
@@ -359,6 +389,7 @@ def fallback_report(official: List[Dict[str, Any]], tencent: Optional[Dict[str, 
         items.append(
             {
                 "bucket": "official_tech",
+                "event_type": "",
                 "vendor": _short(it.get("vendor_hint") or "官方", 60),
                 "model_name": _short(it.get("title") or "官方更新", 120),
                 "what_it_does": summary,

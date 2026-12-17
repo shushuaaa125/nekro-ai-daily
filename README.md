@@ -77,6 +77,7 @@ git config core.hooksPath .githooks
 - 卡片顶部显示更新时间；置信度四色：绿=交叉确认、蓝=官方一手、金=仅腾讯二手、灰=未证实。也可设为 `text` 或 `both`。
 - 卡片按**模型厂家分组**：每个厂家的官方图标 + 名称 + 条数（如 OpenAI 4 条），下面列该厂家的全部相关新闻；周报沿用同一分组，仍保留“本周趋势 / 下周关注”。
 - 卡片会写清 交叉确认/官方一手/仅腾讯/未证实 的色块和置信度；面板 `/api/card` 可看最新卡片。
+- **事件印章**：日报/周报卡片中，符合「新模型 / 大版本 / 重大能力 / 价格变动」四类的条目会在新闻卡片右上角盖斜向双线印章；模型没把握就留空 `event_type`，不硬贴。
 - 默认不主动推送；在 NA 插件配置的 `PUSH_CHAT_KEYS` 里填会话 key，或用群订阅命令加入。
 - 推送用 `send_text(..., record=False)`，不会进入会话的 AI 上下文。
 - 长日报按段落拆成多条，默认每条不超过 1400 字符。
@@ -90,6 +91,7 @@ git config core.hooksPath .githooks
 - 已报道条目指纹保存在 `plugin_data/shushu.ai_daily/seen.json`：官方来源用 URL+标题组成的指纹（因为 DeepSeek/智谱等更新页 URL 长期不变），Tencent 参考/未证实条目用标题指纹。已报道的条目不会在后续日报重复出现。
 - 腾讯研究院仍然只检索当天文章；搜不到才回退到前 1~2 天。回退文章里的旧条目会被标题指纹过滤，标题略有改写时仍可能偶发重复。
 - 日报每天只自动跑一次；08:30 后发布会进入下一次日报，或手动在面板点“立即生成日报”，不会实时刷新。
+- **快讯独立检查**：默认每 60 分钟检查一次官方来源新增（`ALERT_ENABLED` / `ALERT_INTERVAL_MINUTES`），23:00–07:00 静默；只发「新模型/大版本/重大能力/价格变动」类高信号快讯，普通更新继续进日报。快讯有独立水位线和去重，不改变日报的 08:30 一次、`last_success_ts` 或 `seen`；同一条可能既出快讯也进下一份完整日报。
 
 ## 周报 · 一周 AI 大事件
 
@@ -125,6 +127,9 @@ git config core.hooksPath .githooks
 - `AUTO_PUSH`：生成后是否自动推送到会话
 - `PUSH_CHAT_KEYS`：逗号分隔的聊天频道
 - `PUSH_HOUR` / `PUSH_MINUTE`：本地时间（默认 08:30）
+- `ALERT_ENABLED`：是否启用快讯检查（默认开启）
+- `ALERT_INTERVAL_MINUTES`：快讯检查间隔，默认 60 分钟（可设 30–60）
+- `ALERT_QUIET_START` / `ALERT_QUIET_END`：快讯静默时段，默认 23:00–07:00
 - `LOOKBACK_HOURS`：首次运行/尚无水位线时的初始回看窗口（默认 48 小时）；正常日报使用 `state.last_success_ts` 起算的滚动水位线
 - `ENABLE_OFFICIAL` / `ENABLE_TENCENT`：抓官方 / 抓腾讯研究院对照
 - `MODEL_GROUP`：整理用模型组，留空使用 NA 当前模型组

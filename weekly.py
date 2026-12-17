@@ -22,6 +22,7 @@ WEEKLY_PROMPT = """请根据下面「本周候选条目」生成一份中文 AI 
 3. themes 写 2-4 条「本周趋势」；watch 写 1-3 条「下周关注/待确认」，每条尽量以「MM-DD：」开头写预计日期，无法判断就写「待定：」；没有就空数组。watch 只列未来要关注/验证的事，不重复本周新闻。
 4. candidate_refs 只能填写材料里 W 开头的编号，不要编造；每个条目至少一个。
 5. 不要声称是全网统计；只基于候选与已核验的日报。
+6. 每条 items 给 event_type：new_model=全新模型/系列首次发布；major_version=现有模型大版本升级；major_capability=重大能力或重要功能上线；price_change=API 定价、订阅或计费变化；null=普通更新/不符合。没有把握就填 null，不要硬贴。
 
 严格输出 JSON：
 {
@@ -33,6 +34,7 @@ WEEKLY_PROMPT = """请根据下面「本周候选条目」生成一份中文 AI 
     {
       "candidate_refs": ["W1"],
       "bucket": "new_model | upgrade | official_tech",
+      "event_type": "new_model | major_version | major_capability | price_change | null",
       "vendor": "厂家/机构",
       "model_name": "模型名或主题",
       "what_it_does": "能做什么",
@@ -71,6 +73,7 @@ def build_candidates(daily_reports: List[Dict[str, Any]]) -> List[Dict[str, Any]
             if cand is None:
                 cand = {
                     "vendor": _short(it.get("vendor") or "", 60),
+                    "event_type": it.get("event_type") or "",
                     "model_name": model,
                     "what_it_does": _short(it.get("what_it_does") or "", 220),
                     "improvements": [_short(x, 100) for x in (it.get("improvements") or []) if _short(x, 100)][:4],
@@ -91,6 +94,8 @@ def build_candidates(daily_reports: List[Dict[str, Any]]) -> List[Dict[str, Any]
                         cand["official_sources"].append(src)
                 cand["confidence"] = _best_confidence(cand.get("confidence"), it.get("confidence"))
                 cand["tencent_match"] = cand.get("tencent_match") or bool(it.get("tencent_match"))
+                if not cand.get("event_type") and it.get("event_type"):
+                    cand["event_type"] = it.get("event_type")
                 if not cand.get("tencent_quote") and it.get("tencent_quote"):
                     cand["tencent_quote"] = _short(it.get("tencent_quote"), 220)
     out = list(merged.values())
@@ -113,6 +118,7 @@ def add_official_candidates(candidates: List[Dict[str, Any]], official: List[Dic
             continue
         cand = {
             "vendor": _short(e.get("vendor_hint") or "官方", 60),
+            "event_type": "",
             "model_name": model,
             "what_it_does": _short(e.get("summary") or "", 220),
             "improvements": [],
@@ -148,7 +154,7 @@ def build_prompt(candidates: List[Dict[str, Any]]) -> str:
     for c in candidates:
         lines.append(
             f"[{c['ref']}] {c.get('vendor') or '官方'} | {c.get('model_name')} | "
-            f"置信度={c.get('confidence')} | 日期={c.get('last_date') or ''}\n"
+            f"置信度={c.get('confidence')} | 日期={c.get('last_date') or ''} | 已知事件={c.get('event_type') or '—'}\n"
             f"能做什么：{_short(c.get('what_it_does') or '', 220)}\n"
             f"提升：{'；'.join(c.get('improvements') or []) or '（材料未给出）'}\n"
             f"官方来源：{' / '.join((s.get('source_name') or '') for s in (c.get('official_sources') or [])[:2])}"
@@ -187,9 +193,16 @@ def validate_weekly(data: Dict[str, Any], candidates: List[Dict[str, Any]]) -> D
                 seen_src.add(key)
                 srcs.append(s)
         quote = next((str(c.get("tencent_quote") or "") for c in cs if c.get("tencent_quote")), "")
+        event_type = report_mod.normalize_event_type(raw.get("event_type")) or next(
+            (report_mod.normalize_event_type(c.get("event_type")) for c in cs if c.get("event_type")), ""
+        )
+        bucket = str(raw.get("bucket") or "official_tech")
+        if not event_type and bucket == "new_model":
+            event_type = "new_model"
         items.append(
             {
-                "bucket": str(raw.get("bucket") or "official_tech"),
+                "bucket": bucket,
+                "event_type": event_type,
                 "vendor": _short(raw.get("vendor") or cs[0].get("vendor") or "", 60),
                 "model_name": _short(raw.get("model_name") or cs[0].get("model_name") or "", 130),
                 "what_it_does": _short(raw.get("what_it_does") or cs[0].get("what_it_does") or "", 180),
@@ -224,6 +237,7 @@ def fallback_items(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         out.append(
             {
                 "bucket": "official_tech",
+                "event_type": c.get("event_type") or "",
                 "vendor": c.get("vendor") or "官方",
                 "model_name": c.get("model_name") or "官方更新",
                 "what_it_does": c.get("what_it_does") or "",

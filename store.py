@@ -170,6 +170,29 @@ def save_seen(seen: Dict[str, Any]) -> None:
     _write_json(data_dir() / "seen.json", seen)
 
 
+def load_alert_state() -> Dict[str, Any]:
+    data = _read_json(data_dir() / "alerts_state.json", None)
+    if not isinstance(data, dict):
+        data = {}
+    if not isinstance(data.get("checked"), dict):
+        data["checked"] = {}
+    if not isinstance(data.get("sent"), dict):
+        data["sent"] = {}
+    return data
+
+
+def save_alert_state(data: Dict[str, Any]) -> None:
+    _write_json(data_dir() / "alerts_state.json", data)
+
+
+def save_alert_report(report: Dict[str, Any]) -> None:
+    _write_json(data_dir() / "alerts" / "latest.json", report)
+
+
+def load_latest_alert() -> Optional[Dict[str, Any]]:
+    return _read_json(data_dir() / "alerts" / "latest.json", None)
+
+
 def load_subscriptions() -> Dict[str, Any]:
     data = _read_json(data_dir() / "subscriptions.json", None)
     if not isinstance(data, dict):

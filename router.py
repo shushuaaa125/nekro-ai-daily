@@ -40,6 +40,10 @@ def create_router() -> APIRouter:
             "auto_push": bool(cfg.AUTO_PUSH),
             "push_style": str(cfg.PUSH_STYLE),
             "push_time": f"{int(cfg.PUSH_HOUR):02d}:{int(cfg.PUSH_MINUTE):02d}",
+            "alert_enabled": bool(cfg.ALERT_ENABLED),
+            "alert_interval_minutes": int(cfg.ALERT_INTERVAL_MINUTES),
+            "alert_quiet_start": int(cfg.ALERT_QUIET_START),
+            "alert_quiet_end": int(cfg.ALERT_QUIET_END),
             "push_chat_keys": service.chat_keys(cfg),
             "lookback_hours": int(cfg.LOOKBACK_HOURS),
             "tencent_enabled": bool(cfg.ENABLE_TENCENT),
@@ -67,6 +71,12 @@ def create_router() -> APIRouter:
                     "last_push_date",
                     "last_push_ts",
                     "last_push_error",
+                    "last_alert_attempt_ts",
+                    "last_alert_scan_ts",
+                    "last_alert_checked_at",
+                    "last_alert_error",
+                    "last_alert_sent_ts",
+                    "last_alert_titles",
                     "last_weekly_run_date",
                     "last_weekly_success_ts",
                     "last_weekly_error",
@@ -153,6 +163,24 @@ def create_router() -> APIRouter:
                 "text": report.get("text") or "",
                 "headline": report.get("headline") or "",
             }
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(status_code=500, content={"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+    @router.get("/api/alert/latest")
+    async def api_alert_latest():
+        report = store.load_latest_alert()
+        if not report:
+            return {"ok": False, "error": "还没有快讯"}
+        return {"ok": True, "report": report}
+
+    @router.post("/api/alert/push")
+    async def api_alert_push(chat_key: str = ""):
+        report = store.load_latest_alert()
+        if not report:
+            return JSONResponse(status_code=404, content={"ok": False, "error": "还没有快讯"})
+        try:
+            errors = await service.push_report(report, get_config(), keys=[chat_key] if chat_key else None)
+            return {"ok": not errors, "push_errors": errors}
         except Exception as exc:  # noqa: BLE001
             return JSONResponse(status_code=500, content={"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 

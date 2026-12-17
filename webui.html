@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 前沿速递</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f6f8;--card:#fff;--ink:#182230;--muted:#667085;--line:#e4e7ec;--accent:#2563eb;--good:#067647;--warn:#b54708;--soft:#eef4ff}
+@media(prefers-color-scheme:dark){:root{--bg:#101418;--card:#182026;--ink:#e6edf3;--muted:#98a2b3;--line:#2b3440;--accent:#7aa2ff;--good:#75e0a7;--warn:#fdb022;--soft:#192740}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.6 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif}
+.wrap{max-width:1040px;margin:0 auto;padding:26px 18px 50px}
+header{display:flex;flex-wrap:wrap;align-items:end;justify-content:space-between;gap:12px;margin-bottom:18px}
+h1{font-size:25px;margin:0}sub{color:var(--muted)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px;margin:14px 0;box-shadow:0 3px 16px rgba(0,0,0,.04)}
+.pills{display:flex;flex-wrap:wrap;gap:8px}.pill{border:1px solid var(--line);border-radius:999px;padding:4px 11px;font-size:12px;color:var(--muted)}
+button{cursor:pointer;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:9px;padding:9px 14px;font:inherit;margin-right:8px}button.primary{background:var(--accent);color:#fff;border-color:var(--accent)}button:disabled{opacity:.5;cursor:wait}
+.muted{color:var(--muted)}.small{font-size:12px}.err{color:var(--warn);white-space:pre-wrap}
+pre{white-space:pre-wrap;word-break:break-word;margin:0;font:13.5px/1.75 ui-monospace,SFMono-Regular,Consolas,"Microsoft YaHei",monospace}
+details{margin-top:9px}summary{cursor:pointer;color:var(--accent)}
+.history-item{padding:8px 0;border-top:1px solid var(--line)}.history-item:first-child{border-top:0}
+.layout{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(240px,.8fr);gap:16px}@media(max-width:800px){.layout{grid-template-columns:1fr}}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <div><h1>📡 AI 前沿速递</h1><div class="muted">官方模型发布、能力与提升 · 腾讯研究院 AI 速递对照 · 带置信度日报</div></div>
+  <div class="pills" id="pills"></div>
+</header>
+<div class="card">
+  <button class="primary" id="runBtn">立即生成日报</button>
+  <button id="pushBtn">生成并推送到聊天</button>
+  <span class="muted small" id="hint">未生成前不会发消息到聊天</span>
+  <div id="runResult" class="small" style="margin-top:10px"></div>
+</div>
+<div class="layout">
+  <div>
+    <div class="card"><div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><b>最新日报</b><span class="muted small" id="latestMeta"></span></div><hr style="border:0;border-top:1px solid var(--line);margin:12px 0"><img id="cardImg" alt="日报卡片" style="display:none;width:100%;height:auto;border-radius:12px;margin-bottom:14px;border:1px solid var(--line)"><details open><summary>文字详细版</summary><pre id="latestText" style="margin-top:10px">加载中…</pre></details></div>
+  </div>
+  <div>
+    <div class="card"><b>运行状态</b><div id="statusBody" class="small muted" style="margin-top:10px">加载中…</div></div>
+    <div class="card"><b>群订阅</b><div class="muted small" style="margin-top:6px">发送 <code>订阅群号AI前沿日报</code> / <code>订阅群号AI前沿周报</code> 订阅；<code>退订群号AI前沿日报</code> / <code>退订群号AI前沿周报</code> 退订</div><div id="subsBody" class="small" style="margin-top:8px">加载中…</div></div>
+    <div class="card"><b>历史</b><div id="history" class="small" style="margin-top:8px">加载中…</div></div>
+  </div>
+</div>
+<div class="card">
+  <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:center">
+    <div><b>周报 · 一周 AI 大事件</b><div class="muted small">参考阿里云云栖号分栏：模型风向标 / 科技第一线；默认每周一 09:00 汇总过去 7 天</div></div>
+    <div><button id="weeklyRunBtn">生成周报</button><button id="weeklyPushBtn">生成并推送周报</button></div>
+  </div>
+  <div id="weeklyResult" class="small" style="margin-top:10px"></div>
+  <hr style="border:0;border-top:1px solid var(--line);margin:12px 0">
+  <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap"><b>最新周报</b><span class="muted small" id="weeklyMeta"></span></div>
+  <img id="weeklyCardImg" alt="周报卡片" style="display:none;width:100%;height:auto;border-radius:12px;margin:12px 0;border:1px solid var(--line)">
+  <details open><summary>周报文字版</summary><pre id="weeklyText" style="margin-top:10px">加载中…</pre></details>
+</div>
+<p class="muted small">口径：官方来源=厂家官网/RSS/官方更新日志；腾讯研究院内容来自公开镜像，仅作对照。交叉确认=两条独立来源都提到；仅腾讯条目未找到官方原文，置信度中。</p>
+</div>
+<script>
+const base = location.pathname.replace(/\/panel\/?$/, '');
+const $ = id => document.getElementById(id);
+function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
+function fmtTime(ts){if(!ts)return '—';try{return new Date(ts*1000).toLocaleString('zh-CN',{hour12:false})}catch(e){return String(ts)}}
+async function getJson(path,opt){const r=await fetch(base+path,opt);let j;try{j=await r.json()}catch(e){throw new Error('HTTP '+r.status)}if(!r.ok||j.ok===false)throw new Error(j.error||('HTTP '+r.status));return j}
+async function loadStatus(){
+  const d=await getJson('/api/status');
+  $('pills').innerHTML = [
+    `自动生成 ${d.auto_generate?'开':'关'}`, `每日 ${d.push_time}`, `自动推送 ${d.auto_push?'开':'关'}`,
+    `周报 ${d.weekly_enabled?('周'+'一二三四五六日'[d.weekly_weekday-1]+' '+d.weekly_time):'关'}`,
+    `回看 ${d.lookback_hours}h`, `腾讯对照 ${d.tencent_enabled?'开':'关'}`, `官方源 ${d.official_enabled?'开':'关'}`
+  ].map(x=>`<span class="pill">${esc(x)}</span>`).join('');
+  const st=d.state||{};
+  $('statusBody').innerHTML = [
+    ['上次成功', st.last_success_ts?fmtTime(st.last_success_ts):'—'],
+    ['上次尝试', st.last_attempt_ts?fmtTime(st.last_attempt_ts):'—'],
+    ['上次推送', st.last_push_date?`${st.last_push_date} ${st.last_push_ts?fmtTime(st.last_push_ts):''}`:'—'],
+    ['最新日报', d.latest_date||'—'],
+    ['最新周报', d.latest_weekly_period||'—'],
+    ['群订阅数', d.subscription_count??0],
+    ['模型组', d.latest_model_group||'—'],
+    ['官方条目数', d.latest_item_count??'—'],
+  ].map(([k,v])=>`<div><span class="muted">${esc(k)}：</span>${esc(v)}</div>`).join('') +
+  (st.last_error?`<div class="err" style="margin-top:6px">上次错误：${esc(st.last_error)}</div>`:'') +
+  (st.last_push_error?`<div class="err" style="margin-top:6px">推送错误：${esc(st.last_push_error)}</div>`:'');
+}
+async function loadSubscriptions(){
+  try{const j=await getJson('/api/subscriptions'); const rows=j.subscriptions||[]; $('subsBody').innerHTML=(rows.map(x=>`<div class="history-item"><code>${esc(x.chat_key)}</code> <span class="muted">${esc(x.subscribed_by||'')}</span> <button style="padding:3px 8px;margin:0 0 0 6px" onclick="removeSub('${esc(x.chat_key)}')">移除</button></div>`).join('')||'<span class="muted">暂无群订阅</span>');}
+  catch(e){$('subsBody').textContent='读取订阅失败：'+e.message}
+}
+async function removeSub(key){if(!confirm('移除这个订阅？'))return; try{await getJson('/api/subscriptions/remove?chat_key='+encodeURIComponent(key),{method:'POST'}); await Promise.all([loadSubscriptions(),loadStatus()]);}catch(e){alert('移除失败：'+e.message)}}
+async function loadWeekly(){
+  try{const j=await getJson('/api/weekly/latest'); const r=j.report||{}; $('weeklyText').textContent=r.text||'（无正文）'; $('weeklyText').classList.remove('muted'); $('weeklyMeta').textContent=[r.period_label||'',r.generated_at?fmtTime(r.generated_at):'',r.model_group?('模型组 '+r.model_group):''].filter(Boolean).join(' · '); const im=$('weeklyCardImg'); if(r.card_file){im.src=base+'/api/weekly/card?t='+Date.now();im.style.display='block';im.onerror=()=>{im.style.display='none'}}else{im.style.display='none'} }
+  catch(e){$('weeklyText').textContent='还没有周报。点“生成周报”，或等周一 09:00。'; $('weeklyText').classList.add('muted'); $('weeklyMeta').textContent=''; $('weeklyCardImg').style.display='none';}
+}
+async function loadLatest(){
+  try{const j=await getJson('/api/latest'); const r=j.report||{}; $('latestText').textContent=r.text||'（无正文）'; $('latestText').classList.remove('muted'); $('latestMeta').textContent=[r.date||'',r.generated_at?fmtTime(r.generated_at):'',r.model_group?('模型组 '+r.model_group):''].filter(Boolean).join(' · '); const im=$('cardImg'); if(r.card_file){im.src=base+'/api/card?t='+Date.now();im.style.display='block';im.onerror=()=>{im.style.display='none'}}else{im.style.display='none'} }
+  catch(e){$('latestText').textContent='还没有日报。点“立即生成日报”，或等定时任务。'; $('latestText').classList.add('muted'); $('latestMeta').textContent=''; $('cardImg').style.display='none';}
+}
+async function loadHistory(){
+  try{const j=await getJson('/api/history?limit=14'); $('history').innerHTML=(j.history||[]).map(h=>`<div class="history-item"><a href="#" data-d="${esc(h.date)}">${esc(h.date)}</a> <span class="muted">${esc(h.headline||'')}</span></div>`).join('')||'<span class="muted">暂无历史</span>';
+    $('history').querySelectorAll('a').forEach(a=>a.onclick=async ev=>{ev.preventDefault(); $('latestMeta').textContent='查看 '+a.dataset.d; try{const j=await getJson('/api/history?limit=60'); const h=(j.history||[]).find(x=>x.date===a.dataset.d); if(h){$('latestText').textContent=h.text;$('latestText').classList.remove('muted'); const im=$('cardImg'); im.src=base+'/api/card?date='+a.dataset.d+'&t='+Date.now(); im.style.display='block'; im.onerror=()=>{im.style.display='none'}}}catch(e){}});
+  }catch(e){$('history').textContent='读取历史失败：'+e.message}
+}
+async function run(push){
+  $('runBtn').disabled=true;$('pushBtn').disabled=true;$('runResult').textContent=push?'正在抓取、整理并推送，可能需要半分钟到几分钟…':'正在抓取、整理，可能需要半分钟到几分钟…';
+  try{
+    const j=await getJson('/api/run?push='+(push?1:0)+'&trigger=panel',{method:'POST'});
+    $('runResult').innerHTML = `完成：官方条目 ${j.official_count??'—'}，对照日期 ${esc(j.reference_date||'—')}，模型组 ${esc(j.model_group||'—')}`+(j.llm_error?`<div class="err">模型整理降级：${esc(j.llm_error)}</div>`:'')+((j.push_errors||[]).length?`<div class="err">推送问题：${esc(j.push_errors.join('；'))}</div>`:(push?'<div>已推送。</div>':''));
+    await Promise.all([loadStatus(),loadLatest(),loadHistory()]);
+  }catch(e){$('runResult').innerHTML='<span class="err">失败：'+esc(e.message)+'</span>'}finally{$('runBtn').disabled=false;$('pushBtn').disabled=false}
+}
+$('runBtn').onclick=()=>run(false); $('pushBtn').onclick=()=>{if(confirm('生成并推送到配置的聊天？'))run(true)};
+async function runWeekly(push){
+  $('weeklyRunBtn').disabled=true;$('weeklyPushBtn').disabled=true;$('weeklyResult').textContent=push?'正在汇总本周条目并推送…':'正在汇总本周条目…';
+  try{
+    const j=await getJson('/api/weekly/run?push='+(push?1:0)+'&trigger=panel',{method:'POST'});
+    $('weeklyResult').innerHTML = `完成：周期 ${esc(j.period_label||'—')}，候选 ${j.candidate_count??'—'}，日报天数 ${j.daily_report_days??'—'}`+(j.llm_error?`<div class="err">模型整理降级：${esc(j.llm_error)}</div>`:'')+((j.push_errors||[]).length?`<div class="err">推送问题：${esc(j.push_errors.join('；'))}</div>`:(push?'<div>已推送。</div>':''));
+    await Promise.all([loadStatus(),loadWeekly()]);
+  }catch(e){$('weeklyResult').innerHTML='<span class="err">失败：'+esc(e.message)+'</span>'}finally{$('weeklyRunBtn').disabled=false;$('weeklyPushBtn').disabled=false}
+}
+$('weeklyRunBtn').onclick=()=>runWeekly(false); $('weeklyPushBtn').onclick=()=>{if(confirm('生成周报并推送到配置的聊天？'))runWeekly(true)};
+loadStatus().catch(e=>{$('statusBody').textContent='读取状态失败：'+e.message});loadSubscriptions();loadLatest();loadHistory();loadWeekly();
+</script>
+</body>
+</html>

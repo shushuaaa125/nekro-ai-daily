@@ -1,7 +1,8 @@
-﻿__pycache__/
+__pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
 .DS_Store
 plugin_data/
 *.log
+.privacy-denylist.txt

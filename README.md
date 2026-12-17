@@ -15,6 +15,22 @@
 - **手动安装**：把本仓库内容放到 `plugins/packages/ai_daily/`，重启 NA 后在插件管理中启用。
 - 需要 NA 2.4.0+，Python 3.11+。
 
+## 发布前脱敏检查
+
+本仓库每次推送到 GitHub 前都必须先通过脱敏扫描：
+
+```bash
+python scripts/privacy_check.py
+```
+
+检查范围包括 onebot 私聊/群会话 key、`[@id:QQ@]` 提及标记、私网 IP、本机用户目录、独立数字 ID（QQ/群号）、邮箱、常见 token 和 PNG 文本元数据。脚本会扫描 `git ls-files` 中所有已跟踪/未忽略文件；可在仓库根目录放一个不提交的 `.privacy-denylist.txt`（已在 `.gitignore`）补充昵称等本地敏感词。
+
+在本地启用 Git pre-push 钩子（本仓库已配置）：
+
+```bash
+git config core.hooksPath .githooks
+```
+
 ## 信源
 
 ### 官方一手来源（自动抓取）

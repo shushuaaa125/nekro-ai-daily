@@ -6,3 +6,11 @@ __pycache__/
 plugin_data/
 *.log
 .privacy-denylist.txt
+.env
+.env.*
+*.jsonl
+*.db
+*.sqlite*
+*.bak
+backups/
+config.yaml

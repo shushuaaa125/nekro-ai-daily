@@ -62,7 +62,7 @@ const base = location.pathname.replace(/\/panel\/?$/, '');
 const $ = id => document.getElementById(id);
 function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
 function fmtTime(ts){if(!ts)return '—';try{return new Date(ts*1000).toLocaleString('zh-CN',{hour12:false})}catch(e){return String(ts)}}
-async function getJson(path,opt){const r=await fetch(base+path,opt);let j;try{j=await r.json()}catch(e){throw new Error('HTTP '+r.status)}if(!r.ok||j.ok===false)throw new Error(j.error||('HTTP '+r.status));return j}
+async function getJson(path,opt){const r=await panelFetch(base+path,opt);let j;try{j=await r.json()}catch(e){throw new Error('HTTP '+r.status)}if(!r.ok||j.ok===false)throw new Error(j.error||('HTTP '+r.status));return j}
 async function loadStatus(){
   const d=await getJson('/api/status');
   $('pills').innerHTML = [
@@ -91,21 +91,25 @@ async function loadStatus(){
   (st.last_alert_error?`<div class="err">快讯异常：${esc(st.last_alert_error)}</div>`:'');
 }
 async function loadSubscriptions(){
-  try{const j=await getJson('/api/subscriptions'); const rows=j.subscriptions||[]; $('subsBody').innerHTML=(rows.map(x=>`<div class="history-item"><code>${esc(x.chat_key)}</code> <span class="muted">${esc(x.subscribed_by||'')}</span> <button style="padding:3px 8px;margin:0 0 0 6px" onclick="removeSub('${esc(x.chat_key)}')">移除</button></div>`).join('')||'<span class="muted">暂无群订阅</span>');}
+  try{
+    const j=await getJson('/api/subscriptions');const rows=j.subscriptions||[];
+    $('subsBody').innerHTML=rows.map(x=>`<div class="history-item"><code>${esc(x.chat_key)}</code> <span class="muted">${esc(x.subscribed_by||'')}</span> <button style="padding:3px 8px;margin:0 0 0 6px">移除</button></div>`).join('')||'<span class="muted">暂无群订阅</span>';
+    $('subsBody').querySelectorAll('button').forEach((button,i)=>button.onclick=()=>removeSub(rows[i].chat_key));
+  }
   catch(e){$('subsBody').textContent='读取订阅失败：'+e.message}
 }
 async function removeSub(key){if(!confirm('移除这个订阅？'))return; try{await getJson('/api/subscriptions/remove?chat_key='+encodeURIComponent(key),{method:'POST'}); await Promise.all([loadSubscriptions(),loadStatus()]);}catch(e){alert('移除失败：'+e.message)}}
 async function loadWeekly(){
-  try{const j=await getJson('/api/weekly/latest'); const r=j.report||{}; $('weeklyText').textContent=r.text||'（无正文）'; $('weeklyText').classList.remove('muted'); $('weeklyMeta').textContent=[r.period_label||'',r.generated_at?fmtTime(r.generated_at):'',r.model_group?('模型组 '+r.model_group):''].filter(Boolean).join(' · '); const im=$('weeklyCardImg'); if(r.card_file){im.src=base+'/api/weekly/card?t='+Date.now();im.style.display='block';im.onerror=()=>{im.style.display='none'}}else{im.style.display='none'} }
+  try{const j=await getJson('/api/weekly/latest'); const r=j.report||{}; $('weeklyText').textContent=r.text||'（无正文）'; $('weeklyText').classList.remove('muted'); $('weeklyMeta').textContent=[r.period_label||'',r.generated_at?fmtTime(r.generated_at):'',r.model_group?('模型组 '+r.model_group):''].filter(Boolean).join(' · '); const im=$('weeklyCardImg'); if(r.card_file){await panelImage(im,base+'/api/weekly/card?t='+Date.now()).catch(()=>{im.style.display='none'})}else{im.style.display='none'} }
   catch(e){$('weeklyText').textContent='还没有周报。点“生成周报”，或等周一 09:00。'; $('weeklyText').classList.add('muted'); $('weeklyMeta').textContent=''; $('weeklyCardImg').style.display='none';}
 }
 async function loadLatest(){
-  try{const j=await getJson('/api/latest'); const r=j.report||{}; $('latestText').textContent=r.text||'（无正文）'; $('latestText').classList.remove('muted'); $('latestMeta').textContent=[r.date||'',r.generated_at?fmtTime(r.generated_at):'',r.model_group?('模型组 '+r.model_group):''].filter(Boolean).join(' · '); const im=$('cardImg'); if(r.card_file){im.src=base+'/api/card?t='+Date.now();im.style.display='block';im.onerror=()=>{im.style.display='none'}}else{im.style.display='none'} }
+  try{const j=await getJson('/api/latest'); const r=j.report||{}; $('latestText').textContent=r.text||'（无正文）'; $('latestText').classList.remove('muted'); $('latestMeta').textContent=[r.date||'',r.generated_at?fmtTime(r.generated_at):'',r.model_group?('模型组 '+r.model_group):''].filter(Boolean).join(' · '); const im=$('cardImg'); if(r.card_file){await panelImage(im,base+'/api/card?t='+Date.now()).catch(()=>{im.style.display='none'})}else{im.style.display='none'} }
   catch(e){$('latestText').textContent='还没有日报。点“立即生成日报”，或等定时任务。'; $('latestText').classList.add('muted'); $('latestMeta').textContent=''; $('cardImg').style.display='none';}
 }
 async function loadHistory(){
   try{const j=await getJson('/api/history?limit=14'); $('history').innerHTML=(j.history||[]).map(h=>`<div class="history-item"><a href="#" data-d="${esc(h.date)}">${esc(h.date)}</a> <span class="muted">${esc(h.headline||'')}</span></div>`).join('')||'<span class="muted">暂无历史</span>';
-    $('history').querySelectorAll('a').forEach(a=>a.onclick=async ev=>{ev.preventDefault(); $('latestMeta').textContent='查看 '+a.dataset.d; try{const j=await getJson('/api/history?limit=60'); const h=(j.history||[]).find(x=>x.date===a.dataset.d); if(h){$('latestText').textContent=h.text;$('latestText').classList.remove('muted'); const im=$('cardImg'); im.src=base+'/api/card?date='+a.dataset.d+'&t='+Date.now(); im.style.display='block'; im.onerror=()=>{im.style.display='none'}}}catch(e){}});
+    $('history').querySelectorAll('a').forEach(a=>a.onclick=async ev=>{ev.preventDefault(); $('latestMeta').textContent='查看 '+a.dataset.d; try{const j=await getJson('/api/history?limit=60'); const h=(j.history||[]).find(x=>x.date===a.dataset.d); if(h){$('latestText').textContent=h.text;$('latestText').classList.remove('muted'); const im=$('cardImg'); await panelImage(im,base+'/api/card?date='+encodeURIComponent(a.dataset.d)+'&t='+Date.now()).catch(()=>{im.style.display='none'})}}catch(e){}});
   }catch(e){$('history').textContent='读取历史失败：'+e.message}
 }
 async function run(push){

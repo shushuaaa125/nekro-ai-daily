@@ -6,6 +6,8 @@ from __future__ import annotations
 import re
 import subprocess
 import sys
+import hashlib
+import zlib
 from pathlib import Path
 
 
@@ -14,6 +16,7 @@ TEXT_SUFFIXES = {".py", ".md", ".txt", ".toml", ".html", ".yml", ".yaml", ".json
 TEXT_NAMES = {"LICENSE", ".gitignore", ".githooks/pre-push"}
 
 PATTERNS = [
+    ('Tavily 或认证头', re.compile(r'(?i)tvly-[\w-]{8,}|bearer\s+[a-z0-9._-]{12,}|(?:[?&](?:token|api_key|secret)=)[a-z0-9._-]{8,}')),
     ("onebot 会话 key", re.compile(r"onebot_v\d+-(?:group|private)_\d+", re.I)),
     ("[@id:QQ] 提及标记", re.compile(r"\[@id:\d+(?:;nickname:[^\]]*)?@\]")),
     ("私网 IPv4", re.compile(r"\b(?:10\.\d{1,3}|127\.\d{1,3}|192\.168\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3})\.\d{1,3}\b")),
@@ -52,11 +55,14 @@ def _scan_text(rel: str, text: str, deny: list[str]) -> list[str]:
     hits: list[str] = []
     for lineno, line in enumerate(text.splitlines(), 1):
         for name, pat in PATTERNS:
-            if pat.search(line):
-                hits.append(f"{rel}:{lineno}: {name}: {line.strip()[:180]}")
+            probe = line
+            if rel == 'plugin.py' and line.startswith(('_LEGACY_RULES_HASH = ', '_LEGACY_MODEL_HASHES = ')):
+                probe = re.sub(r'"[a-f0-9]{64}"', '"digest"', line)
+            if pat.search(probe):
+                hits.append(f"{rel}:{lineno}: {name}")
         for term in deny:
             if term in line:
-                hits.append(f"{rel}:{lineno}: 本地 denylist: {term[:40]}")
+                hits.append(f"{rel}:{lineno}: 本地隐私词")
     return hits
 
 
@@ -67,40 +73,77 @@ def _png_text_chunks(data: bytes) -> str:
         try:
             length = int.from_bytes(data[p:p + 4], "big")
             typ = data[p + 4:p + 8].decode("latin1")
-            if typ in ("tEXt", "iTXt", "zTXt"):
-                out.append(data[p + 8:p + 8 + min(length, 2000)].decode("utf-8", "replace"))
+            if typ in ("tEXt", "iTXt", "zTXt", "eXIf"):
+                chunk = data[p + 8:p + 8 + length]
+                out.append(chunk.decode('utf8', 'replace'))
+                if typ == 'zTXt' or (typ == 'iTXt' and chunk.split(b'\0', 1)[1][0] == 1):
+                    payload = chunk.split(b'\0', 1)[1]
+                    payload = payload[1:] if typ == 'zTXt' else payload[2:].split(b'\0', 2)[2]
+                    dec = zlib.decompressobj()
+                    out.append(dec.decompress(payload, 1024 * 1024).decode('utf8', 'replace'))
+                    if not dec.eof:
+                        raise ValueError('invalid metadata')
             p += 12 + length
-        except Exception:
-            break
+        except Exception as exc:
+            raise ValueError('invalid PNG metadata') from exc
     return "\n".join(out)
+
+
+def git(*args: str) -> bytes:
+    return subprocess.check_output(['git', '-C', str(ROOT), *args], stderr=subprocess.DEVNULL)
 
 
 def main() -> int:
     deny = _deny_terms()
     errors: list[str] = []
-    files = [p for p in _files() if p.exists() and p.is_file()]
-    for p in files:
-        rel = str(p.relative_to(ROOT)).replace("\\", "/")
-        if rel in TEXT_NAMES or p.suffix.lower() in TEXT_SUFFIXES:
-            try:
-                txt = p.read_text(encoding="utf-8-sig")
-            except Exception:
-                continue
-            errors.extend(_scan_text(rel, txt, deny))
-        elif p.suffix.lower() == ".png":
-            txt = _png_text_chunks(p.read_bytes())
-            if txt.strip():
-                errors.extend(_scan_text(rel + " PNG metadata", txt, deny))
+    files = set()
+    allowed = set((ROOT / 'scripts/public-files.txt').read_text(encoding='utf8').splitlines())
+    def check(rel, data):
+        if rel not in allowed or rel.startswith(('plugin_data/', '.privacy-', '.env', 'backups/')):
+            errors.append('未列入发布清单的文件（路径省略）')
+            return
+        sig = (rel, hashlib.sha256(data).digest())
+        if sig in files:
+            return
+        files.add(sig)
+        if rel.endswith(('.png','.ttc')):
+            if rel.endswith('.png'):
+                errors.extend(_scan_text(rel, _png_text_chunks(data), deny))
+            if any(term.encode() in data for term in deny) or re.search(rb'onebot_v\d+-|ghp_|github_pat_|tvly-|-----BEGIN ',data,re.I):
+                errors.append(rel+': binary privacy hit')
         else:
-            # 字体等非文本资源只做少量 ASCII token 的原始字节检查，避免
-            # 对字体二进制做任意数字匹配造成误报。
-            b = p.read_bytes()
-            for token in (b"onebot_v11-", b"[@id:", b"ghp_", b"github_pat_", b"-----BEGIN "):
-                if token.lower() in b.lower():
-                    errors.append(f"{rel}: 二进制资源命中 {token.decode('latin1')!r}")
-            for term in deny:
-                if term.encode("utf-8") in b:
-                    errors.append(f"{rel}: 二进制资源命中本地 denylist")
+            errors.extend(_scan_text(rel, data.decode('utf-8-sig'), deny))
+    def identity(who):
+        if not re.search(r'<[^<> ]+@users\.noreply\.github\.com>', who) or any(x in who for x in deny):
+            errors.append('提交身份未使用隐私邮箱或包含敏感词')
+    if '--push' in sys.argv:
+        commits=set()
+        for line in sys.stdin:
+            _,local,_,remote=line.split()
+            if not local.strip('0'):
+                continue
+            args=[local,'--not','--remotes'] if not remote.strip('0') else [remote+'..'+local]
+            commits.update(git('rev-list',*args).decode().splitlines())
+        for rev in commits:
+            info=git('show','-s','--format=%an <%ae>%n%cn <%ce>%n%B',rev).decode().split('\n',2)
+            identity(info[0]);identity(info[1]);errors.extend(_scan_text('commit',info[2],deny))
+            for row in git('ls-tree','-rz',rev).split(b'\0'):
+                if not row:continue
+                desc,path=row.split(b'\t',1);mode,kind,sha=desc.split()
+                if mode not in (b'100644',b'100755') or kind!=b'blob':raise ValueError('non-file')
+                check(path.decode(),git('cat-file','blob',sha.decode()))
+    else:
+        for key in ('GIT_AUTHOR_IDENT','GIT_COMMITTER_IDENT'):identity(git('var',key).decode())
+        for row in git('ls-files','-sz').split(b'\0'):
+            if not row:continue
+            desc,path=row.split(b'\t',1);mode,sha,stage=desc.split()
+            if mode not in (b'100644',b'100755') or stage!=b'0':raise ValueError('invalid index')
+            check(path.decode(),git('cat-file','blob',sha.decode()))
+        for path in git('ls-files','-z','--cached','--others','--exclude-standard').split(b'\0'):
+            if not path:continue
+            file=ROOT/path.decode()
+            if file.is_symlink() or not file.resolve().is_relative_to(ROOT):raise ValueError('unsafe path')
+            if file.is_file():check(path.decode(),file.read_bytes())
     if errors:
         print(f"PRIVACY CHECK FAILED — {len(errors)} issue(s):")
         for e in errors[:200]:

@@ -14,7 +14,7 @@ plugin = NekroPlugin(
         "每日抓取 AI 厂商官方新模型/技术动态，对照腾讯研究院 AI 速递，"
         "输出带来源与置信度的中文日报。"
     ),
-    version="1.2.1",
+    version="1.2.2",
     author="shushu",
     url="",
     webui_path="/panel",

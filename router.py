@@ -8,23 +8,22 @@ from fastapi import APIRouter, Body
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 from . import service, store
+from .panel_auth import panel_page, protected_router
 from .plugin import get_config, plugin
 
 
 @plugin.mount_router()
 def create_router() -> APIRouter:
-    router = APIRouter()
+    shell = APIRouter()
+    router = protected_router()
 
-    @router.get("/", include_in_schema=False)
+    @shell.get("/", include_in_schema=False)
     async def entry():
         return RedirectResponse(url=f"/plugins/{plugin.key}/panel")
 
-    @router.get("/panel", include_in_schema=False)
+    @shell.get("/panel", include_in_schema=False)
     async def panel():
-        path = Path(__file__).with_name("webui.html")
-        if not path.exists():
-            return JSONResponse(status_code=404, content={"ok": False, "error": "webui.html missing"})
-        return FileResponse(str(path), media_type="text/html", headers={"Cache-Control": "no-store"})
+        return panel_page('webui.html')
 
     @router.get("/api/status")
     async def api_status():
@@ -299,4 +298,5 @@ def create_router() -> APIRouter:
         except Exception as exc:  # noqa: BLE001
             return JSONResponse(status_code=500, content={"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
-    return router
+    shell.include_router(router)
+    return shell

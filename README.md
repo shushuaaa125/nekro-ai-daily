@@ -149,7 +149,7 @@ git config core.hooksPath .githooks
 - `LOOKBACK_HOURS`：首次运行/尚无水位线时的初始回看窗口（默认 48 小时）；正常日报使用 `state.last_success_ts` 起算的滚动水位线
 - `ENABLE_OFFICIAL` / `ENABLE_TENCENT`：抓官方 / 抓腾讯研究院对照
 - `MODEL_GROUP`：整理用模型组，留空使用 NA 当前模型组
-- `REVIEW_MODEL_GROUP`：独立贴章复核模型组，默认 `GPT`；留空跳过复核
+- `REVIEW_MODEL_GROUP`：独立贴章复核模型组，默认留空，不额外调用复核模型。已有配置保持不变。
 - `REVIEW_ATTEMPTS`：同一批独立复核次数，默认 3 次（1–5）
 - `EVENT_STAMPS_ENABLED`：是否显示事件章并启用复核，默认关闭
 - `MAX_OFFICIAL_ENTRIES`、`MAX_TENCENT_CHARS`、`MAX_REPORT_CHARS`、`PUSH_CHUNK_CHARS`：长度限制

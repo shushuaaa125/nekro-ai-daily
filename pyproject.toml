@@ -1,5 +1,5 @@
 [project]
 name = "ai-daily"
-version = "1.1.0"
+version = "1.2.0"
 description = "AI 前沿速递：官方模型发布 + 腾讯研究院 AI 速递对照，带置信度日报"
 requires-python = ">=3.11"

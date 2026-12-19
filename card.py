@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
+from . import confidence as conf_mod
 from PIL import Image, ImageColor, ImageDraw, ImageFont
 
 W = 1080
@@ -20,23 +21,17 @@ MUTED = "#8C9B95"
 LINE = "#2A363B"
 WHITE = "#1B2428"          # card surface in the dark theme
 DARK = "#0E2228"
-ACCENTS = {
-    "high": "#7BC7A6",
-    "official": "#8DB3DF",
-    "reference": "#D2AD70",
-    "other": "#A0ADB3",
-}
-SOFT = {
-    "high": "#1C322B",
-    "official": "#1D2C3D",
-    "reference": "#332A1B",
-    "other": "#242E32",
-}
+ACCENTS = conf_mod.ACCENTS
+SOFT = conf_mod.SOFT
 EVENT_STYLES = {
     "new_model": ("新模型", "#8DB3DF", "#1D2C3D"),
     "major_version": ("大版本", "#B7A1E3", "#2A2440"),
+    "minor_update": ("小版本", "#9EC6C3", "#1E3330"),
     "major_capability": ("重大能力", "#7BC7A6", "#1C322B"),
     "price_change": ("价格变动", "#D2AD70", "#332A1B"),
+    "retirement": ("下线退役", "#D2AD70", "#332A1B"),
+    "open_weights": ("开源", "#7BC7A6", "#1C322B"),
+    "security": ("安全事件", "#D9A097", "#382422"),
 }
 FONT_DIR = Path(__file__).with_name("fonts")
 
@@ -110,10 +105,7 @@ def _host(url: str) -> str:
 
 
 def _confidence_group(it: Dict[str, Any]) -> str:
-    c = it.get("confidence")
-    if c in ("high", "official", "reference"):
-        return c
-    return "other"
+    return conf_mod.group(it.get("confidence"))
 
 
 _ICON_DIR = Path(__file__).with_name("icons")
@@ -158,9 +150,6 @@ _VENDOR_NAMES = {
     "zhipu": "智谱",
 }
 
-_CONF_RANK = {"high": 3, "official": 2, "reference": 1, "low": 0}
-
-
 def _vendor_group(item: Dict[str, Any]) -> Tuple[str, str]:
     vendor = _clean(item.get("vendor") or "其他")
     key = _icon_key(vendor, item.get("model_name"))
@@ -178,10 +167,12 @@ def _group_by_vendor(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         groups[key]["items"].append(it)
     result = []
     for g in groups.values():
-        g["items"].sort(key=lambda it: -_CONF_RANK.get(str(it.get("confidence") or "other"), 0))
-        g["best"] = max((str(it.get("confidence") or "other") for it in g["items"]), key=lambda c: _CONF_RANK.get(c, 0))
+        g["items"].sort(key=lambda it: -conf_mod.rank(it.get("confidence")))
+        g["best"] = conf_mod.canonical(
+            max((it.get("confidence") for it in g["items"]), key=conf_mod.rank, default=conf_mod.OTHER)
+        )
         result.append(g)
-    result.sort(key=lambda g: (-_CONF_RANK.get(g["best"], 0), -len(g["items"]), g["name"]))
+    result.sort(key=lambda g: (-conf_mod.rank(g["best"]), -len(g["items"]), g["name"]))
     return result
 
 
@@ -298,26 +289,450 @@ def _draw_hero(draw: ImageDraw.ImageDraw, y: int, report: Dict[str, Any]) -> int
     return y + h + 18
 
 
-def _event_stamp(label: str, fg: str, bg: str) -> Image.Image:
-    """Make a slightly tilted double-frame ink stamp."""
-    f = _font(21, True)
-    probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    tw = probe.textlength(label, font=f)
-    cw, ch, pad = int(tw) + 38, 44, 7
-    layer = Image.new("RGBA", (cw + pad * 2, ch + pad * 2), (0, 0, 0, 0))
+def _event_seal(event_type: str, label: str, icon_variant: str = "", version_label: str = "") -> Image.Image:
+    """Make a slightly tilted round, antique-gold ink seal."""
+    size = 180
+    center = size // 2
+    gold = ImageColor.getrgb("#D2AD70")
+    ink = ImageColor.getrgb("#30291E")
+    layer = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     d = ImageDraw.Draw(layer)
-    fg_rgb = ImageColor.getrgb(fg)
-    bg_rgb = ImageColor.getrgb(bg)
-    d.rounded_rectangle(
-        (pad, pad, pad + cw - 1, pad + ch - 1), radius=6,
-        fill=bg_rgb + (190,), outline=fg_rgb + (245,), width=3,
-    )
-    d.rounded_rectangle(
-        (pad + 5, pad + 5, pad + cw - 6, pad + ch - 6), radius=3,
-        outline=fg_rgb + (170,), width=1,
-    )
-    d.text((pad + cw / 2, pad + ch / 2 - 1), label, font=f, fill=fg_rgb + (255,), anchor="mm")
-    return layer.rotate(-8, resample=Image.BICUBIC, expand=True)
+    compact = event_type == "minor_update" and icon_variant == "compact"
+    if compact:
+        r = 60
+        d.ellipse((center - r, center - r, center + r, center + r), fill=ink + (235,))
+        for a in range(0, 360, 24):
+            d.arc((center - r, center - r, center + r, center + r), a + 2, a + 18, fill=gold + (245,), width=4)
+    else:
+        r = 76
+        d.ellipse(
+            (center - r, center - r, center + r, center + r),
+            fill=ink + (235,), outline=gold + (238,), width=5,
+        )
+        r2 = 62
+        d.ellipse(
+            (center - r2, center - r2, center + r2, center + r2),
+            outline=gold + (155,), width=2,
+        )
+    # per-type emblem inside the ring, above the label
+    cy = center - 30
+    cx = center
+    if event_type == "major_version":
+        icon_variant = icon_variant or "digits"
+        if icon_variant == "rocket":
+            d.polygon([(cx - 4, cy + 11), (cx, cy + 18), (cx + 4, cy + 11)], fill=gold + (220,))
+            d.polygon([(cx - 5, cy + 3), (cx - 15, cy + 14), (cx - 5, cy + 11)], fill=gold + (255,))
+            d.polygon([(cx + 5, cy + 3), (cx + 15, cy + 14), (cx + 5, cy + 11)], fill=gold + (255,))
+            d.polygon(
+                [(cx, cy - 20), (cx + 6, cy - 10), (cx + 7, cy + 8), (cx + 4, cy + 11),
+                 (cx - 4, cy + 11), (cx - 7, cy + 8), (cx - 6, cy - 10)],
+                fill=gold + (255,),
+            )
+            d.ellipse((cx - 3, cy - 7, cx + 3, cy - 1), fill=ink + (230,))
+        elif icon_variant == "stairs":
+            d.polygon(
+                [(cx - 19, cy + 14), (cx - 19, cy + 6), (cx - 9, cy + 6), (cx - 9, cy - 2),
+                 (cx + 1, cy - 2), (cx + 1, cy - 10), (cx + 11, cy - 10), (cx + 11, cy - 18),
+                 (cx + 19, cy - 18), (cx + 19, cy + 14)],
+                fill=gold + (255,),
+            )
+        elif icon_variant == "refresh":
+            d.arc((cx - 17, cy - 17, cx + 17, cy + 17), 35, 305, fill=gold + (255,), width=4)
+            d.polygon([(cx + 1, cy - 18), (cx + 15, cy - 12), (cx + 3, cy - 4)], fill=gold + (255,))
+        elif icon_variant == "version":
+            d.rounded_rectangle((cx - 19, cy - 14, cx + 19, cy + 12), radius=5, outline=gold + (255,), width=3)
+            d.text((cx, cy - 2), "v5", font=_font(24, True), fill=gold + (255,), anchor="mm")
+        elif icon_variant == "calendar":
+            d.rounded_rectangle((cx - 17, cy - 13, cx + 17, cy + 16), radius=4, outline=gold + (255,), width=3)
+            d.line((cx - 17, cy - 5, cx + 17, cy - 5), fill=gold + (255,), width=2)
+            for rx in (-9, 9):
+                d.line((cx + rx, cy - 18, cx + rx, cy - 9), fill=gold + (255,), width=3)
+            d.polygon([(cx + 6, cy + 16), (cx + 17, cy + 5), (cx + 17, cy + 16)], fill=gold + (255,))
+            for dx, dy in ((-8, 2), (0, 2), (8, 2), (-8, 9), (0, 9)):
+                d.ellipse((cx + dx - 2, cy + dy - 2, cx + dx + 2, cy + dy + 2), fill=gold + (255,))
+        elif icon_variant == "flag":
+            d.line((cx - 12, cy - 17, cx - 12, cy + 16), fill=gold + (255,), width=3)
+            d.polygon([(cx - 10, cy - 15), (cx + 16, cy - 9), (cx - 10, cy - 1)], fill=gold + (255,))
+            d.ellipse((cx - 16, cy + 13, cx - 8, cy + 21), fill=gold + (255,))
+        elif icon_variant == "confetti":
+            d.polygon([(cx - 18, cy + 16), (cx - 12, cy + 1), (cx - 1, cy + 7)], fill=gold + (255,))
+            for x1, y1, x2, y2 in (
+                (cx + 1, cy - 2, cx + 5, cy - 12), (cx + 8, cy + 1, cx + 16, cy - 5),
+                (cx + 5, cy + 6, cx + 15, cy + 8), (cx + 10, cy - 7, cx + 17, cy - 15),
+            ):
+                d.line((x1, y1, x2, y2), fill=gold + (255,), width=2)
+            for px, py in ((cx + 2, cy - 16), (cx + 17, cy - 13), (cx + 18, cy + 1), (cx + 2, cy + 14)):
+                d.ellipse((px - 2, py - 2, px + 2, py + 2), fill=gold + (255,))
+        elif icon_variant == "digits":
+            if version_label:
+                version_text = version_label
+                fit_font = _font(31, True)
+                for fs in (34, 31, 28, 25, 22, 19):
+                    fit_font = _font(fs, True)
+                    if d.textlength(version_text, font=fit_font) <= 78:
+                        break
+                d.text((cx, cy - 1), version_text, font=fit_font, fill=gold + (255,), anchor="mm")
+            else:
+                # No official version label was found: fall back to the old
+                # chevrons rather than inventing a made-up version number.
+                for dy in (-7, 6):
+                    d.line(
+                        [(cx - 16, cy + dy + 6), (cx, cy + dy - 8), (cx + 16, cy + dy + 6)],
+                        fill=gold + (255,), width=5, joint="curve",
+                    )
+        else:
+            for dy in (-7, 6):
+                d.line(
+                    [(cx - 16, cy + dy + 6), (cx, cy + dy - 8), (cx + 16, cy + dy + 6)],
+                    fill=gold + (255,), width=5, joint="curve",
+                )
+    elif event_type == "major_capability":
+        icon_variant = icon_variant or "wand"
+        if icon_variant == "star":
+            star = [
+                (cx, cy - 19), (cx + 5, cy - 5), (cx + 19, cy), (cx + 5, cy + 5),
+                (cx, cy + 19), (cx - 5, cy + 5), (cx - 19, cy), (cx - 5, cy - 5),
+            ]
+            d.polygon(star, fill=gold + (255,))
+        elif icon_variant == "thumb":
+            d.rounded_rectangle((cx - 19, cy - 3, cx - 12, cy + 15), radius=3, fill=gold + (255,))
+            d.rounded_rectangle((cx - 9, cy - 1, cx + 15, cy + 15), radius=6, fill=gold + (255,))
+            d.polygon(
+                [
+                    (cx - 9, cy - 1), (cx - 8, cy - 11), (cx - 5, cy - 18),
+                    (cx - 1, cy - 18), (cx + 2, cy - 12), (cx + 2, cy - 1),
+                ],
+                fill=gold + (255,),
+            )
+            for fx in (cx + 4, cx + 9):
+                d.line((fx, cy + 1, fx, cy + 13), fill=ink + (200,), width=2)
+        elif icon_variant == "muscle":
+            d.line((cx - 16, cy + 12, cx + 7, cy + 10), fill=gold + (255,), width=14, joint="curve")
+            d.ellipse((cx - 15, cy - 4, cx + 7, cy + 12), fill=gold + (255,))
+            d.line((cx + 7, cy + 9, cx + 9, cy - 8), fill=gold + (255,), width=13, joint="curve")
+            d.rounded_rectangle((cx + 2, cy - 16, cx + 18, cy - 3), radius=6, fill=gold + (255,))
+            d.arc((cx - 11, cy - 2, cx + 4, cy + 11), 200, 330, fill=ink + (160,), width=2)
+        elif icon_variant == "flame":
+            flame = [
+                (cx, cy - 20), (cx + 5, cy - 11), (cx + 11, cy - 8), (cx + 9, cy - 2),
+                (cx + 15, cy + 1), (cx + 13, cy + 9), (cx + 7, cy + 15), (cx, cy + 18),
+                (cx - 8, cy + 15), (cx - 13, cy + 9), (cx - 11, cy + 1), (cx - 8, cy - 2),
+                (cx - 6, cy - 9),
+            ]
+            d.polygon(flame, fill=gold + (255,))
+            inner_flame = [
+                (cx + 1, cy - 2), (cx + 4, cy + 3), (cx + 5, cy + 8), (cx + 2, cy + 13),
+                (cx - 2, cy + 14), (cx - 6, cy + 10), (cx - 5, cy + 5), (cx - 2, cy + 2),
+            ]
+            d.polygon(inner_flame, fill=ink + (180,))
+        elif icon_variant == "diamond":
+            d.polygon(
+                [(cx - 17, cy - 8), (cx - 8, cy - 18), (cx + 8, cy - 18), (cx + 17, cy - 8), (cx, cy + 18)],
+                fill=gold + (255,),
+            )
+            d.line((cx - 17, cy - 8, cx + 17, cy - 8), fill=ink + (170,), width=2)
+            d.line((cx - 8, cy - 18, cx - 4, cy - 8), fill=ink + (150,), width=2)
+            d.line((cx + 8, cy - 18, cx + 4, cy - 8), fill=ink + (150,), width=2)
+            d.line((cx - 4, cy - 8, cx, cy + 18), fill=ink + (130,), width=1)
+            d.line((cx + 4, cy - 8, cx, cy + 18), fill=ink + (130,), width=1)
+        elif icon_variant == "rocket":
+            d.polygon([(cx - 4, cy + 11), (cx, cy + 18), (cx + 4, cy + 11)], fill=gold + (220,))
+            d.polygon([(cx - 5, cy + 3), (cx - 15, cy + 14), (cx - 5, cy + 11)], fill=gold + (255,))
+            d.polygon([(cx + 5, cy + 3), (cx + 15, cy + 14), (cx + 5, cy + 11)], fill=gold + (255,))
+            d.polygon(
+                [(cx, cy - 20), (cx + 6, cy - 10), (cx + 7, cy + 8), (cx + 4, cy + 11),
+                 (cx - 4, cy + 11), (cx - 7, cy + 8), (cx - 6, cy - 10)],
+                fill=gold + (255,),
+            )
+            d.ellipse((cx - 3, cy - 7, cx + 3, cy - 1), fill=ink + (230,))
+        elif icon_variant == "trophy":
+            d.arc((cx - 25, cy - 17, cx - 8, cy + 1), 90, 270, fill=gold + (255,), width=3)
+            d.arc((cx + 8, cy - 17, cx + 25, cy + 1), 270, 450, fill=gold + (255,), width=3)
+            d.rectangle((cx - 3, cy + 4, cx + 3, cy + 12), fill=gold + (255,))
+            d.rounded_rectangle((cx - 10, cy + 11, cx + 10, cy + 16), radius=2, fill=gold + (255,))
+            d.polygon(
+                [(cx - 15, cy - 18), (cx + 15, cy - 18), (cx + 10, cy - 2), (cx + 6, cy + 3),
+                 (cx, cy + 5), (cx - 6, cy + 3), (cx - 10, cy - 2)],
+                fill=gold + (255,),
+            )
+            d.line((cx - 7, cy - 14, cx + 7, cy - 14), fill=ink + (150,), width=2)
+        elif icon_variant == "brain":
+            d.ellipse((cx - 16, cy - 11, cx + 1, cy + 10), fill=gold + (255,))
+            d.ellipse((cx - 1, cy - 11, cx + 16, cy + 10), fill=gold + (255,))
+            d.line((cx, cy - 11, cx, cy + 11), fill=ink + (170,), width=2)
+            d.arc((cx - 13, cy - 7, cx - 3, cy + 4), 180, 310, fill=ink + (160,), width=2)
+            d.arc((cx + 3, cy - 7, cx + 13, cy + 4), 230, 360, fill=ink + (160,), width=2)
+            d.arc((cx - 11, cy + 1, cx - 2, cy + 9), 200, 340, fill=ink + (160,), width=2)
+            d.arc((cx + 2, cy + 1, cx + 11, cy + 9), 200, 340, fill=ink + (160,), width=2)
+        elif icon_variant == "chip":
+            for tx in (-8, -3, 3, 8):
+                d.line((cx + tx, cy - 12, cx + tx, cy - 18), fill=gold + (255,), width=2)
+                d.line((cx + tx, cy + 12, cx + tx, cy + 18), fill=gold + (255,), width=2)
+            for ty in (-8, -3, 3, 8):
+                d.line((cx - 12, cy + ty, cx - 18, cy + ty), fill=gold + (255,), width=2)
+                d.line((cx + 12, cy + ty, cx + 18, cy + ty), fill=gold + (255,), width=2)
+            d.rounded_rectangle((cx - 12, cy - 12, cx + 12, cy + 12), radius=3, fill=gold + (255,))
+            d.rounded_rectangle((cx - 6, cy - 6, cx + 6, cy + 6), radius=2, fill=ink + (230,))
+            d.ellipse((cx - 2, cy - 2, cx + 2, cy + 2), fill=gold + (255,))
+        elif icon_variant == "wand":
+            d.line((cx - 15, cy + 15, cx + 8, cy - 8), fill=gold + (255,), width=4)
+            sx, sy = cx + 11, cy - 11
+            d.polygon(
+                [(sx, sy - 10), (sx + 3, sy - 3), (sx + 10, sy), (sx + 3, sy + 3),
+                 (sx, sy + 10), (sx - 3, sy + 3), (sx - 10, sy), (sx - 3, sy - 3)],
+                fill=gold + (255,),
+            )
+            d.ellipse((cx - 10, cy - 12, cx - 7, cy - 9), fill=gold + (255,))
+        elif icon_variant == "gear":
+            pts = []
+            for i in range(16):
+                a = -math.pi / 2 + i * math.pi / 8
+                rr = 18 if i % 2 == 0 else 12
+                pts.append((cx + rr * math.cos(a), cy + rr * math.sin(a)))
+            d.polygon(pts, fill=gold + (255,))
+            d.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), fill=ink + (235,))
+        elif icon_variant == "key":
+            d.ellipse((cx - 20, cy - 6, cx - 7, cy + 7), outline=gold + (255,), width=4)
+            d.line((cx - 7, cy, cx + 17, cy), fill=gold + (255,), width=4)
+            d.line((cx + 9, cy, cx + 9, cy + 8), fill=gold + (255,), width=3)
+            d.line((cx + 14, cy, cx + 14, cy + 7), fill=gold + (255,), width=3)
+        elif icon_variant == "target":
+            for rr, ww in ((17, 3), (9, 2)):
+                d.ellipse((cx - rr, cy - rr, cx + rr, cy + rr), outline=gold + (255,), width=ww)
+            d.ellipse((cx - 3, cy - 3, cx + 3, cy + 3), fill=gold + (255,))
+        elif icon_variant == "bulb":
+            d.ellipse((cx - 11, cy - 18, cx + 11, cy + 4), fill=gold + (255,))
+            d.rounded_rectangle((cx - 5, cy + 3, cx + 5, cy + 15), radius=3, fill=gold + (255,))
+            d.line((cx - 5, cy + 9, cx + 5, cy + 9), fill=ink + (200,), width=2)
+            d.line((cx - 4, cy + 13, cx + 4, cy + 13), fill=ink + (200,), width=2)
+        else:
+            bolt = [
+                (cx + 5, cy - 17), (cx - 15, cy + 2), (cx - 2, cy + 2),
+                (cx - 7, cy + 18), (cx + 15, cy - 4), (cx + 3, cy - 4),
+            ]
+            d.polygon(bolt, fill=gold + (255,))
+    elif event_type == "price_change":
+        d.ellipse((cx - 16, cy - 16, cx + 16, cy + 16), outline=gold + (255,), width=3)
+        d.text((cx, cy - 1), "¥", font=_font(23, True), fill=gold + (255,), anchor="mm")
+    elif event_type == "minor_update":
+        icon_variant = icon_variant or "refresh"
+        g = gold + (255,)
+        if icon_variant == "compact":
+            pass
+        elif icon_variant == "gear":
+            pts = []
+            for i in range(16):
+                a = -math.pi / 2 + i * math.pi / 8
+                rr = 18 if i % 2 == 0 else 12
+                pts.append((cx + rr * math.cos(a), cy + rr * math.sin(a)))
+            d.polygon(pts, fill=g)
+            d.ellipse((cx - 7, cy - 7, cx + 7, cy + 7), fill=ink + (235,))
+        elif icon_variant == "puzzle":
+            d.rounded_rectangle((cx - 15, cy - 10, cx + 15, cy + 15), radius=4, fill=g)
+            d.ellipse((cx - 5, cy - 19, cx + 5, cy - 9), fill=g)
+            d.ellipse((cx + 8, cy - 5, cx + 22, cy + 9), fill=ink + (235,))
+        elif icon_variant == "sprout":
+            d.line((cx, cy + 17, cx, cy - 6), fill=g, width=3)
+            d.polygon(
+                [(cx - 1, cy - 2), (cx - 8, cy - 10), (cx - 18, cy - 12), (cx - 15, cy - 1), (cx - 6, cy + 3)],
+                fill=g,
+            )
+            d.polygon(
+                [(cx + 1, cy - 7), (cx + 8, cy - 15), (cx + 19, cy - 16), (cx + 15, cy - 4), (cx + 5, cy + 1)],
+                fill=g,
+            )
+        elif icon_variant == "doc_pencil":
+            d.rounded_rectangle((cx - 18, cy - 16, cx + 2, cy + 16), radius=4, outline=g, width=3)
+            for yy in (-8, 0, 8):
+                d.line((cx - 13, cy + yy, cx - 3, cy + yy), fill=g, width=2)
+            d.line((cx + 2, cy + 13, cx + 18, cy - 14), fill=g, width=5)
+            d.polygon([(cx + 15, cy - 19), (cx + 20, cy - 12), (cx + 12, cy - 14)], fill=g)
+        elif icon_variant == "wrench":
+            d.line((cx - 15, cy + 15, cx + 5, cy - 5), fill=g, width=5)
+            d.ellipse((cx + 1, cy - 21, cx + 21, cy - 1), fill=g)
+            d.ellipse((cx + 7, cy - 15, cx + 15, cy - 7), fill=ink + (235,))
+            d.line((cx + 11, cy - 19, cx + 18, cy - 12), fill=ink + (235,), width=5)
+        elif icon_variant == "pulse":
+            d.line(
+                [(cx - 18, cy), (cx - 10, cy), (cx - 5, cy - 13), (cx + 1, cy + 13),
+                 (cx + 6, cy - 7), (cx + 10, cy), (cx + 18, cy)],
+                fill=g, width=4, joint="curve",
+            )
+        elif icon_variant == "hourglass":
+            d.rounded_rectangle((cx - 13, cy - 18, cx + 13, cy - 14), radius=2, fill=g)
+            d.rounded_rectangle((cx - 13, cy + 14, cx + 13, cy + 18), radius=2, fill=g)
+            d.polygon([(cx - 9, cy - 14), (cx + 9, cy - 14), (cx + 2, cy), (cx - 2, cy)], fill=g)
+            d.polygon([(cx - 2, cy), (cx + 2, cy), (cx + 9, cy + 14), (cx - 9, cy + 14)], fill=g)
+        elif icon_variant == "plus_one":
+            d.text((cx, cy - 1), "+1", font=_font(34, True), fill=g, anchor="mm")
+        elif icon_variant == "sliders":
+            for yy, kx in ((cy - 11, cx - 6), (cy, cx + 7), (cy + 11, cx - 3)):
+                d.line((cx - 18, yy, cx + 18, yy), fill=g, width=2)
+                d.ellipse((kx - 4, yy - 4, kx + 4, yy + 4), fill=g)
+        elif icon_variant == "stack":
+            d.rounded_rectangle((cx - 19, cy + 5, cx + 19, cy + 15), radius=3, fill=g)
+            d.rounded_rectangle((cx - 15, cy - 4, cx + 15, cy + 4), radius=3, fill=g)
+            d.rounded_rectangle((cx - 10, cy - 15, cx + 10, cy - 7), radius=3, fill=g)
+        elif icon_variant == "dots":
+            for dx in (-14, 0, 14):
+                d.ellipse((cx + dx - 5, cy - 5, cx + dx + 5, cy + 5), fill=g)
+        elif icon_variant == "footprints":
+            d.ellipse((cx - 13, cy - 5, cx - 3, cy + 11), fill=g)
+            for tx, ty in ((cx - 13, cy - 10), (cx - 8, cy - 13), (cx - 4, cy - 11)):
+                d.ellipse((tx - 2, ty - 2, tx + 2, ty + 2), fill=g)
+            d.ellipse((cx + 3, cy + 1, cx + 13, cy + 17), fill=g)
+            for tx, ty in ((cx + 3, cy - 4), (cx + 8, cy - 7), (cx + 12, cy - 5)):
+                d.ellipse((tx - 2, ty - 2, tx + 2, ty + 2), fill=g)
+        elif icon_variant == "flask":
+            d.polygon(
+                [(cx - 4, cy - 18), (cx + 4, cy - 18), (cx + 4, cy - 5), (cx + 16, cy + 12),
+                 (cx + 12, cy + 17), (cx - 12, cy + 17), (cx - 16, cy + 12), (cx - 4, cy - 5)],
+                fill=g,
+            )
+            d.line((cx - 10, cy + 8, cx + 10, cy + 8), fill=ink + (180,), width=2)
+            for bx, by in ((-4, 12), (3, 8), (6, 13)):
+                d.ellipse((cx + bx - 2, cy + by - 2, cx + bx + 2, cy + by + 2), fill=ink + (180,))
+        elif icon_variant == "branch":
+            d.line((cx - 9, cy - 15, cx - 9, cy + 15), fill=g, width=3)
+            d.line((cx - 9, cy + 1, cx + 8, cy + 1), fill=g, width=3)
+            d.line((cx + 8, cy + 1, cx + 8, cy - 9), fill=g, width=3)
+            for nx, ny in ((cx - 9, cy - 15), (cx - 9, cy), (cx - 9, cy + 15), (cx + 8, cy - 9)):
+                d.ellipse((nx - 3, ny - 3, nx + 3, ny + 3), fill=g)
+        elif icon_variant == "bulb":
+            d.ellipse((cx - 11, cy - 18, cx + 11, cy + 4), fill=g)
+            d.rounded_rectangle((cx - 5, cy + 3, cx + 5, cy + 15), radius=3, fill=g)
+            d.line((cx - 5, cy + 9, cx + 5, cy + 9), fill=ink + (200,), width=2)
+            d.line((cx - 4, cy + 13, cx + 4, cy + 13), fill=ink + (200,), width=2)
+        elif icon_variant == "brush":
+            d.line((cx - 15, cy + 15, cx + 1, cy - 1), fill=g, width=4)
+            d.polygon([(cx, cy - 1), (cx + 6, cy - 16), (cx + 16, cy - 10), (cx + 8, cy + 4)], fill=g)
+            d.line((cx + 8, cy - 11, cx + 14, cy - 6), fill=ink + (200,), width=2)
+        elif icon_variant == "dashed_ring":
+            for a in range(0, 360, 45):
+                d.arc((cx - 15, cy - 15, cx + 15, cy + 15), a + 5, a + 28, fill=g, width=3)
+        else:
+            d.arc((cx - 17, cy - 17, cx + 17, cy + 17), 35, 305, fill=g, width=4)
+            d.polygon([(cx + 1, cy - 18), (cx + 15, cy - 12), (cx + 3, cy - 4)], fill=g)
+    elif event_type == "retirement":
+        icon_variant = icon_variant or "power"
+        g = gold + (255,)
+        if icon_variant == "archive_box":
+            d.rounded_rectangle((cx - 18, cy + 3, cx + 18, cy + 17), radius=3, fill=g)
+            d.rectangle((cx - 10, cy + 8, cx + 10, cy + 12), fill=ink + (235,))
+            d.line((cx, cy - 18, cx, cy - 3), fill=g, width=4)
+            d.polygon([(cx - 7, cy - 7), (cx + 7, cy - 7), (cx, cy + 3)], fill=g)
+        elif icon_variant == "calendar_x":
+            d.rounded_rectangle((cx - 16, cy - 14, cx + 16, cy + 16), radius=4, outline=g, width=3)
+            d.line((cx - 16, cy - 5, cx + 16, cy - 5), fill=g, width=2)
+            for rx in (-9, 9):
+                d.line((cx + rx, cy - 18, cx + rx, cy - 9), fill=g, width=3)
+            d.line((cx - 8, cy + 1, cx + 8, cy + 12), fill=g, width=4)
+            d.line((cx + 8, cy + 1, cx - 8, cy + 12), fill=g, width=4)
+        elif icon_variant == "sunset":
+            d.pieslice((cx - 14, cy - 8, cx + 14, cy + 20), 180, 360, fill=g)
+            d.line((cx - 19, cy + 11, cx + 19, cy + 11), fill=g, width=3)
+        elif icon_variant == "power":
+            d.arc((cx - 17, cy - 17, cx + 17, cy + 17), 300, 600, fill=g, width=4)
+            d.line((cx, cy - 19, cx, cy - 2), fill=g, width=4)
+        elif icon_variant == "prohibition":
+            d.ellipse((cx - 17, cy - 17, cx + 17, cy + 17), outline=g, width=4)
+            d.line((cx - 12, cy + 12, cx + 12, cy - 12), fill=g, width=4)
+        elif icon_variant in ("eol", "end"):
+            d.text((cx, cy - 1), "EOL" if icon_variant == "eol" else "END", font=_font(26, True), fill=g, anchor="mm")
+        elif icon_variant == "exit":
+            d.rounded_rectangle((cx - 18, cy - 17, cx + 1, cy + 17), radius=3, outline=g, width=3)
+            d.line((cx - 1, cy + 1, cx + 18, cy + 1), fill=g, width=3)
+            d.polygon([(cx + 11, cy - 6), (cx + 20, cy + 1), (cx + 11, cy + 8)], fill=g)
+        else:
+            d.rounded_rectangle((cx - 13, cy - 18, cx + 13, cy - 14), radius=2, fill=g)
+            d.rounded_rectangle((cx - 13, cy + 14, cx + 13, cy + 18), radius=2, fill=g)
+            d.polygon([(cx - 9, cy - 14), (cx + 9, cy - 14), (cx + 2, cy), (cx - 2, cy)], fill=g)
+            d.polygon([(cx - 2, cy), (cx + 2, cy), (cx + 9, cy + 14), (cx - 9, cy + 14)], fill=g)
+    elif event_type == "open_weights":
+        icon_variant = icon_variant or "code"
+        g = gold + (255,)
+        if icon_variant == "code":
+            d.text((cx, cy - 1), "</>", font=_font(26, True), fill=g, anchor="mm")
+        elif icon_variant == "open_box":
+            d.polygon([(cx - 18, cy - 2), (cx - 9, cy - 10), (cx - 1, cy - 3), (cx - 10, cy + 4)], fill=g)
+            d.polygon([(cx + 1, cy - 3), (cx + 9, cy - 10), (cx + 18, cy - 2), (cx + 10, cy + 4)], fill=g)
+            d.polygon([(cx - 15, cy + 2), (cx + 15, cy + 2), (cx + 13, cy + 17), (cx - 13, cy + 17)], fill=g)
+            d.ellipse((cx - 10, cy - 2, cx + 10, cy + 4), fill=ink + (235,))
+        elif icon_variant == "key":
+            d.ellipse((cx - 20, cy - 6, cx - 7, cy + 7), outline=g, width=4)
+            d.line((cx - 7, cy, cx + 17, cy), fill=g, width=4)
+            d.line((cx + 9, cy, cx + 9, cy + 8), fill=g, width=3)
+            d.line((cx + 14, cy, cx + 14, cy + 7), fill=g, width=3)
+        elif icon_variant == "branch":
+            d.line((cx - 9, cy - 15, cx - 9, cy + 15), fill=g, width=3)
+            d.line((cx - 9, cy + 1, cx + 8, cy + 1), fill=g, width=3)
+            d.line((cx + 8, cy + 1, cx + 8, cy - 9), fill=g, width=3)
+            for nx, ny in ((cx - 9, cy - 15), (cx - 9, cy), (cx - 9, cy + 15), (cx + 8, cy - 9)):
+                d.ellipse((nx - 3, ny - 3, nx + 3, ny + 3), fill=g)
+        elif icon_variant == "globe":
+            d.ellipse((cx - 17, cy - 17, cx + 17, cy + 17), outline=g, width=3)
+            d.ellipse((cx - 8, cy - 17, cx + 8, cy + 17), outline=g, width=2)
+            d.line((cx - 17, cy, cx + 17, cy), fill=g, width=2)
+        elif icon_variant == "share":
+            for dx, dy in ((10, -13), (10, 13)):
+                d.line((cx - 11, cy + 1, cx + dx, cy + dy), fill=g, width=3)
+            for nx, ny in ((cx - 11, cy + 1), (cx + 10, cy - 13), (cx + 10, cy + 13)):
+                d.ellipse((nx - 4, ny - 4, nx + 4, ny + 4), fill=g)
+        elif icon_variant == "license_doc":
+            d.rounded_rectangle((cx - 14, cy - 18, cx + 14, cy + 18), radius=3, outline=g, width=3)
+            for yy in (-10, -3):
+                d.line((cx - 8, cy + yy, cx + 8, cy + yy), fill=g, width=2)
+            d.line([(cx - 5, cy + 6), (cx + 1, cy + 11), (cx + 10, cy + 1)], fill=g, width=4, joint="curve")
+        elif icon_variant == "braces":
+            d.text((cx, cy - 1), "{}", font=_font(32, True), fill=g, anchor="mm")
+        elif icon_variant == "terminal":
+            d.text((cx, cy - 1), ">_", font=_font(32, True), fill=g, anchor="mm")
+        elif icon_variant == "source_file":
+            d.rounded_rectangle((cx - 14, cy - 18, cx + 14, cy + 18), radius=3, outline=g, width=3)
+            d.line([(cx - 8, cy - 4), (cx - 4, cy), (cx - 8, cy + 4)], fill=g, width=3, joint="curve")
+            d.line([(cx + 8, cy - 4), (cx + 4, cy), (cx + 8, cy + 4)], fill=g, width=3, joint="curve")
+            d.line((cx + 2, cy + 7, cx - 2, cy - 7), fill=g, width=2)
+        elif icon_variant == "open_text":
+            d.text((cx, cy - 1), "OPEN", font=_font(27, True), fill=g, anchor="mm")
+        elif icon_variant == "download":
+            d.line((cx, cy - 19, cx, cy + 4), fill=g, width=4)
+            d.polygon([(cx - 8, cy + 4), (cx + 8, cy + 4), (cx, cy + 16)], fill=g)
+            d.line((cx - 15, cy + 17, cx + 15, cy + 17), fill=g, width=3)
+            d.line((cx - 15, cy + 17, cx - 15, cy + 10), fill=g, width=3)
+            d.line((cx + 15, cy + 17, cx + 15, cy + 10), fill=g, width=3)
+        elif icon_variant == "community":
+            for nx, ny, nr in ((cx - 15, cy - 6, 5), (cx + 15, cy - 6, 5)):
+                d.ellipse((nx - nr, ny - nr, nx + nr, ny + nr), fill=g)
+                d.rounded_rectangle((nx - 8, ny + 6, nx + 8, ny + 16), radius=4, fill=g)
+            d.ellipse((cx - 7, cy - 12, cx + 7, cy + 2), fill=g)
+            d.rounded_rectangle((cx - 11, cy + 2, cx + 11, cy + 17), radius=5, fill=g)
+        else:
+            d.rounded_rectangle((cx - 14, cy - 2, cx + 14, cy + 17), radius=4, fill=g)
+            d.arc((cx - 9, cy - 18, cx + 9, cy + 2), 180, 345, fill=g, width=4)
+            d.line((cx - 9, cy - 9, cx - 9, cy - 2), fill=g, width=4)
+            d.ellipse((cx - 3, cy + 4, cx + 3, cy + 10), fill=ink + (235,))
+            d.line((cx, cy + 8, cx, cy + 13), fill=ink + (235,), width=2)
+    elif event_type == "security":
+        d.polygon([(cx, cy - 19), (cx + 20, cy + 15), (cx - 20, cy + 15)], fill=gold + (255,))
+        d.line((cx, cy - 8, cx, cy + 5), fill=ink + (235,), width=4)
+        d.ellipse((cx - 2.5, cy + 8, cx + 2.5, cy + 13), fill=ink + (235,))
+    else:
+        crown = [
+            (cx - 17, cy + 12), (cx - 20, cy - 10), (cx - 8, cy + 1),
+            (cx, cy - 14), (cx + 8, cy + 1), (cx + 20, cy - 10), (cx + 17, cy + 12),
+        ]
+        d.polygon(crown, fill=gold + (255,))
+        for tx, ty in ((cx - 20, cy - 10), (cx, cy - 14), (cx + 20, cy - 10)):
+            d.ellipse((tx - 2, ty - 2, tx + 2, ty + 2), fill=gold + (255,))
+        d.line((cx - 16, cy + 8, cx + 16, cy + 8), fill=ink + (210,), width=2)
+    if compact:
+        f = _font(31, True)
+        d.text((center, center - 1), label, font=f, fill=gold + (255,), anchor="mm")
+    else:
+        d.ellipse((center - 3, center + 48, center + 3, center + 54), fill=gold + (220,))
+        f = _font(32 if len(label) <= 3 else 26, True)
+        d.text((center, center + 10), label, font=f, fill=gold + (255,), anchor="mm")
+    return layer.rotate(-8, resample=Image.BICUBIC, expand=False)
 
 
 def _draw_item(img: Image.Image, draw: ImageDraw.ImageDraw, y: int, item: Dict[str, Any], idx: int) -> int:
@@ -335,7 +750,7 @@ def _draw_item(img: Image.Image, draw: ImageDraw.ImageDraw, y: int, item: Dict[s
     f_quote = _font(20)
     title = _clean(item.get("model_name") or "未命名")
     vendor = _clean(item.get("vendor") or "官方")
-    label = _clean(item.get("confidence_label") or "参考")
+    label = _clean(conf_mod.label(item.get("confidence"), item.get("confidence_label") or "参考"))
     what = _clean(item.get("what_it_does") or "")
     imps = [_clean(x) for x in (item.get("improvements") or []) if _clean(x)]
     quote = _clean(item.get("tencent_quote") or "")
@@ -356,8 +771,10 @@ def _draw_item(img: Image.Image, draw: ImageDraw.ImageDraw, y: int, item: Dict[s
     il = _lines(draw, imp_text, f_body, inner) if imp_text else []
     sl = _lines(draw, source_text, f_small, inner)
     ql = _lines(draw, quote, f_quote, inner - 24) if quote else []
+    event_label = (EVENT_STYLES.get(str(item.get("event_type") or "")) or ("",))[0]
+    top_extra = 64 if event_label else 0
     # height: badge+title+what+improvements+source+quote
-    height = pad + 34 + 10 + len(tl) * 46 + 8
+    height = pad + 34 + 10 + top_extra + len(tl) * 46 + 8
     if wl:
         height += 26 + 8 + len(wl) * 34 + 8
     if il:
@@ -374,20 +791,22 @@ def _draw_item(img: Image.Image, draw: ImageDraw.ImageDraw, y: int, item: Dict[s
     bw = draw.textlength(label, font=f_badge) + 28
     draw.rounded_rectangle((x0 + pad, cy, x0 + pad + bw, cy + 32), radius=16, fill=soft)
     draw.text((x0 + pad + 14, cy + 1), label, font=f_badge, fill=accent)
-    # tilted double-frame event stamp at the top-right corner; index stays beside it.
+    # index at right; the seal is pasted over it below so it covers both the
+    # number and the card's top-right corner edge.
     right = x1 - pad
-    event_style = EVENT_STYLES.get(str(item.get("event_type") or ""))
-    if event_style:
-        event_label, event_fg, event_bg = event_style
-        stamp = _event_stamp(event_label, event_fg, event_bg)
-        stamp_x = right - stamp.width + 6
-        img.paste(stamp, (stamp_x, cy - 9), stamp)
-        right = stamp_x - 2
-    # index at right
     idx_text = f"{idx:02d}"
     iw = draw.textlength(idx_text, font=_font(21, True))
     draw.text((right - iw, cy + 1), idx_text, font=_font(21, True), fill="#4A5A5F")
-    cy += 34 + 10
+    if event_label:
+        seal = _event_seal(
+            str(item.get("event_type") or ""), event_label,
+            str(item.get("seal_icon") or ""), str(item.get("version_label") or ""),
+        )
+        seal_cx = x1 - 32
+        seal_cy = y + 52
+        seal_anchor_y = seal.height - seal.width // 2
+        img.paste(seal, (seal_cx - seal.width // 2, seal_cy - seal_anchor_y), seal)
+    cy += 34 + 10 + top_extra
     for ln in tl:
         draw.text((x0 + pad, cy), ln, font=f_title, fill=INK)
         cy += 46
@@ -475,7 +894,7 @@ def _make_footer(report: Dict[str, Any], page_no: int, total_pages: int) -> Imag
     y = 14
     d.line((M, y, W - M, y), fill=LINE, width=2)
     y += 13
-    legend = "色标：绿=交叉确认（官方+腾讯研究院）｜蓝=官方一手｜金=仅腾讯研究院二手｜灰=未证实/观察。"
+    legend = conf_mod.LEGEND
     for ln in _lines(d, legend, f, W - M * 2):
         d.text((M, y), ln, font=f, fill=MUTED)
         y += 24
@@ -607,6 +1026,10 @@ def render_cards(report: Dict[str, Any], data_dir: Path) -> List[Path]:
     for group in _group_by_vendor(items):
         y = _draw_vendor_header(img, draw, y, group)
         for i in group["items"]:
+            # Reserve lead space before a stamped card so a page break never
+            # clips the top of the round seal (the previous break stays above it).
+            if str(i.get("event_type") or "") in EVENT_STYLES:
+                y += 24
             y = _draw_item(img, draw, y, i, idx); idx += 1
             breaks.append(y)
 

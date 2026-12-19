@@ -55,7 +55,7 @@ a{color:var(--accent)}
   <img id="weeklyCardImg" alt="周报卡片" style="display:none;width:100%;height:auto;border-radius:12px;margin:12px 0;border:1px solid var(--line)">
   <details open><summary>周报文字版</summary><pre id="weeklyText" style="margin-top:10px">加载中…</pre></details>
 </div>
-<p class="muted small">口径：官方来源=厂家官网/RSS/官方更新日志；腾讯研究院内容来自公开镜像，仅作对照。交叉确认=两条独立来源都提到；仅腾讯条目未找到官方原文，置信度中。</p>
+<p class="muted small">口径：官方来源=厂家官网/RSS/官方更新日志，是最高层级的官方一手；腾讯研究院内容来自公开镜像，仅作对照，不改变来源层级；仅腾讯条目为二手参考。</p>
 </div>
 <script>
 const base = location.pathname.replace(/\/panel\/?$/, '');
@@ -80,9 +80,15 @@ async function loadStatus(){
     ['群订阅数', d.subscription_count??0],
     ['模型组', d.latest_model_group||'—'],
     ['官方条目数', d.latest_item_count??'—'],
+    ['日报来源异常', (st.daily_source_errors||[]).join('、')||'无记录'],
+    ['日报待补发目标', d.daily_pending_targets||0],
+    ['最近耗尽重试', d.daily_failed_date?`${d.daily_failed_date} · ${d.daily_failed_targets} 个目标`:'无记录'],
+    ['快讯来源异常', (st.last_alert_source_errors||[]).join('、')||'无记录'],
+    ['快讯待发 / 失败批次', `${st.last_alert_outbox_count||0} / ${st.last_alert_failed_count||0}`],
   ].map(([k,v])=>`<div><span class="muted">${esc(k)}：</span>${esc(v)}</div>`).join('') +
   (st.last_error?`<div class="err" style="margin-top:6px">上次错误：${esc(st.last_error)}</div>`:'') +
-  (st.last_push_error?`<div class="err" style="margin-top:6px">推送错误：${esc(st.last_push_error)}</div>`:'');
+  (st.last_push_error?`<div class="err" style="margin-top:6px">推送错误：${esc(st.last_push_error)}</div>`:'') +
+  (st.last_alert_error?`<div class="err">快讯异常：${esc(st.last_alert_error)}</div>`:'');
 }
 async function loadSubscriptions(){
   try{const j=await getJson('/api/subscriptions'); const rows=j.subscriptions||[]; $('subsBody').innerHTML=(rows.map(x=>`<div class="history-item"><code>${esc(x.chat_key)}</code> <span class="muted">${esc(x.subscribed_by||'')}</span> <button style="padding:3px 8px;margin:0 0 0 6px" onclick="removeSub('${esc(x.chat_key)}')">移除</button></div>`).join('')||'<span class="muted">暂无群订阅</span>');}
@@ -106,6 +112,7 @@ async function run(push){
   $('runBtn').disabled=true;$('pushBtn').disabled=true;$('runResult').textContent=push?'正在抓取、整理并推送，可能需要半分钟到几分钟…':'正在抓取、整理，可能需要半分钟到几分钟…';
   try{
     const j=await getJson('/api/run?push='+(push?1:0)+'&trigger=panel',{method:'POST'});
+    if(j.skipped){$('runResult').textContent=j.text||'本次未推送。';return;}
     $('runResult').innerHTML = `完成：官方条目 ${j.official_count??'—'}，对照日期 ${esc(j.reference_date||'—')}，模型组 ${esc(j.model_group||'—')}`+(j.llm_error?`<div class="err">模型整理降级：${esc(j.llm_error)}</div>`:'')+((j.push_errors||[]).length?`<div class="err">推送问题：${esc(j.push_errors.join('；'))}</div>`:(push?'<div>已推送。</div>':''));
     await Promise.all([loadStatus(),loadLatest(),loadHistory()]);
   }catch(e){$('runResult').innerHTML='<span class="err">失败：'+esc(e.message)+'</span>'}finally{$('runBtn').disabled=false;$('pushBtn').disabled=false}

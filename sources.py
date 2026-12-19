@@ -148,6 +148,11 @@ def _parse_rss(xml_text: str, source_id: str, source_name: str, vendor: str) -> 
 def _fetch_rss(source: Dict[str, Any], now: datetime, cfg: Any, since: Optional[datetime] = None) -> List[Dict[str, Any]]:
     xml_text = _http_get_text(source["url"], timeout=cfg.FETCH_TIMEOUT)
     items = _parse_rss(xml_text, source["id"], source["name"], source.get("vendor", ""))
+    if source['id'] == 'meta':
+        if not items:
+            raise ValueError('Meta 新闻订阅为空')
+        items = [x for x in items if x['url'].startswith('https://about.fb.com/news/') and
+                 re.search(r'\b(?:AI|Llama|Muse|models?|agents?|reasoning)\b', x['title']+' '+x['summary'], re.I)]
     return [it for it in items if _inside_window(_parse_dt(it.get("published")), now, cfg.LOOKBACK_HOURS, since)]
 
 
@@ -288,7 +293,8 @@ def _parse_minimax_page(url: str, html_text: str, published: str) -> Optional[Di
     }
 
 
-def _fetch_minimax(source: Dict[str, Any], now: datetime, cfg: Any, since: Optional[datetime] = None) -> List[Dict[str, Any]]:
+def _fetch_minimax(source: Dict[str, Any], now: datetime, cfg: Any, since: Optional[datetime] = None,
+                   failures: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     xml_text = _http_get_text(source["url"], timeout=cfg.FETCH_TIMEOUT)
     root = ET.fromstring(xml_text)
     rows: List[Tuple[str, str]] = []
@@ -309,18 +315,25 @@ def _fetch_minimax(source: Dict[str, Any], now: datetime, cfg: Any, since: Optio
             continue
         rows.append((loc, lastmod))
     out: List[Dict[str, Any]] = []
+    rows.sort(key=lambda row: row[1], reverse=True)
+    if failures is not None and len(rows) > 12:
+        failures.append('minimax:截断')
     for loc, lastmod in rows[:12]:
         try:
             page = _http_get_text(loc, timeout=cfg.FETCH_TIMEOUT)
             it = _parse_minimax_page(loc, page, lastmod)
             if it:
                 out.append(it)
+            elif failures is not None:
+                failures.append('minimax:解析')
         except Exception:
+            if failures is not None:
+                failures.append('minimax:正文')
             continue
     return out
 
 
-_SEED_CACHE: Dict[str, Dict[str, Any]] = {}
+_SEED_CACHE: Dict[Tuple[str, str], Dict[str, Any]] = {}
 
 
 def _parse_seed_article(url: str, html_text: str) -> Optional[Dict[str, Any]]:
@@ -350,7 +363,8 @@ def _parse_seed_article(url: str, html_text: str) -> Optional[Dict[str, Any]]:
     }
 
 
-def _fetch_seed(source: Dict[str, Any], now: datetime, cfg: Any, since: Optional[datetime] = None) -> List[Dict[str, Any]]:
+def _fetch_seed(source: Dict[str, Any], now: datetime, cfg: Any, since: Optional[datetime] = None,
+                failures: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     xml_text = _http_get_text(source["url"], timeout=cfg.FETCH_TIMEOUT)
     root = ET.fromstring(xml_text)
     rows: List[Tuple[str, str]] = []
@@ -371,7 +385,7 @@ def _fetch_seed(source: Dict[str, Any], now: datetime, cfg: Any, since: Optional
     # Seeded sitemap lastmod was reset by a site migration (all 2026-12-16),
     # so fetch the newest changed URLs and use the real Chinese date from the article.
     for lastmod, loc in rows[:18]:
-        rec = _SEED_CACHE.get(loc)
+        rec = _SEED_CACHE.get((loc, lastmod))
         if rec is None:
             try:
                 page = _http_get_text(loc, timeout=cfg.FETCH_TIMEOUT)
@@ -379,7 +393,9 @@ def _fetch_seed(source: Dict[str, Any], now: datetime, cfg: Any, since: Optional
             except Exception:
                 rec = None
             if rec:
-                _SEED_CACHE[loc] = rec
+                _SEED_CACHE[(loc, lastmod)] = rec
+            elif failures is not None:
+                failures.append('seed:正文或解析')
         if rec and _inside_window(_parse_dt(rec.get("published")), now, cfg.LOOKBACK_HOURS, since, True):
             out.append(dict(rec))
     return out
@@ -615,6 +631,7 @@ async def _fetch_md_source(source: Dict[str, Any], now: datetime, cfg: Any, sinc
 
 
 OFFICIAL_SOURCES: List[Dict[str, Any]] = [
+    {"id": "meta", "kind": "rss", "name": "Meta Newsroom", "vendor": "Meta", "url": "https://about.fb.com/news/feed/"},
     {"id": "openai", "kind": "rss", "name": "OpenAI News", "vendor": "OpenAI", "url": "https://openai.com/news/rss.xml"},
     {"id": "deepmind", "kind": "rss", "name": "Google DeepMind Blog", "vendor": "Google DeepMind", "url": "https://deepmind.google/blog/rss.xml"},
     {"id": "anthropic", "kind": "anthropic", "name": "Anthropic News", "vendor": "Anthropic", "url": "https://www.anthropic.com/news"},
@@ -643,10 +660,14 @@ def _rank_entries(items: List[Dict[str, Any]], max_n: int) -> List[Dict[str, Any
     return sorted(items, key=score, reverse=True)[:max_n]
 
 
-async def collect_official(cfg: Any, now: Optional[datetime] = None, since: Optional[datetime] = None) -> List[Dict[str, Any]]:
+async def collect_official(cfg: Any, now: Optional[datetime] = None, since: Optional[datetime] = None,
+                           *, failed_sources: Optional[List[str]] = None,
+                           source_starts: Optional[Dict[str, datetime]] = None) -> List[Dict[str, Any]]:
     now = now or datetime.now(TZ)
     results: List[Dict[str, Any]] = []
+    default_since = since
     for source in OFFICIAL_SOURCES:
+        since = (source_starts or {}).get(source['id'], default_since)
         got: List[Dict[str, Any]] = []
         last_exc: Optional[Exception] = None
         for attempt in range(3):
@@ -660,9 +681,9 @@ async def collect_official(cfg: Any, now: Optional[datetime] = None, since: Opti
                 elif source["kind"] == "kimi":
                     got = await asyncio.to_thread(_fetch_kimi, source, now, cfg, since)
                 elif source["kind"] == "minimax":
-                    got = await asyncio.to_thread(_fetch_minimax, source, now, cfg, since)
+                    got = await asyncio.to_thread(_fetch_minimax, source, now, cfg, since, failed_sources)
                 elif source["kind"] == "seed":
-                    got = await asyncio.to_thread(_fetch_seed, source, now, cfg, since)
+                    got = await asyncio.to_thread(_fetch_seed, source, now, cfg, since, failed_sources)
                 elif source["kind"] == "ernie":
                     got = await asyncio.to_thread(_fetch_ernie, source, now, cfg, since)
                 else:
@@ -674,6 +695,8 @@ async def collect_official(cfg: Any, now: Optional[datetime] = None, since: Opti
                 if attempt < 2:
                     await asyncio.sleep(1.5 * (attempt + 1))
         if last_exc is not None:
+            if failed_sources is not None:
+                failed_sources.append(source['id'])
             try:
                 from .plugin import plugin
                 plugin.logger.warning(
@@ -683,7 +706,11 @@ async def collect_official(cfg: Any, now: Optional[datetime] = None, since: Opti
                 pass
         results.extend(got)
     results = _dedupe_entries(results)
-    results = _rank_entries(results, cfg.MAX_OFFICIAL_ENTRIES)
+    # Alerts buffer before limiting model input. The daily cap must not drop events.
+    if failed_sources is None:
+        results = _rank_entries(results, cfg.MAX_OFFICIAL_ENTRIES)
+    else:
+        failed_sources[:] = list(dict.fromkeys(failed_sources))
     # stable IDs for model refs
     for i, it in enumerate(results, 1):
         it["ref"] = f"O{i}"
@@ -763,42 +790,151 @@ def _extract_article_text(html_text: str, url: str) -> str:
     return "\n".join(lines).strip()
 
 
-async def find_tencent_article(cfg: Any, now: Optional[datetime] = None) -> Optional[Dict[str, Any]]:
-    """Find the latest Tencent Research Institute AI Daily article (via Bing)."""
+_TENCENT_DAILY_RE = re.compile(r"腾讯研究院\s*AI\s*速递\s*[-—:：]?\s*(\d{8})(?!\d)")
+
+
+def _tencent_author_candidates(page: str, author_url: str, allowed_dates: set[str]) -> List[Dict[str, str]]:
+    """Pull dated Tencent AI Daily links from the mirrored author page."""
+    out: List[Dict[str, str]] = []
+    for m in re.finditer(r'<a\b[^>]*\bhref="([^"]+)"[^>]*>(.*?)</a>', page, re.I | re.S):
+        href = html_lib.unescape(m.group(1)).strip()
+        title = re.sub(r"\s+", " ", clean_text(m.group(2)))
+        dm = _TENCENT_DAILY_RE.search(title)
+        if not dm:
+            continue
+        day = dm.group(1)
+        if day not in allowed_dates:
+            continue
+        url = urllib.parse.urljoin(author_url, href)
+        parsed = urllib.parse.urlparse(url)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme not in ("http", "https"):
+            continue
+        if not (host == "x-techcon.com" or host.endswith(".x-techcon.com")):
+            continue
+        if "/article/" not in parsed.path:
+            continue
+        out.append({"title": title, "url": url, "date": day})
+    return out
+
+
+async def find_tencent_article(cfg: Any, now: Optional[datetime] = None, *,
+                               failures: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+    """Find the latest Tencent Research Institute AI Daily article.
+
+    Bing is the primary discovery path. Its Chinese query can degrade to
+    generic Tencent homepage links, so the public x-techcon author page is a
+    single-request fallback. Candidate dates, not page order, determine which
+    article we try first.
+    """
     now = now or datetime.now(TZ)
-    queries = [cfg.TENCENT_QUERY]
-    # Give Tencent Institute fallback results if default search misses the day.
+    today = now.strftime("%Y%m%d")
+    allowed_dates = {
+        (now - timedelta(days=back)).strftime("%Y%m%d")
+        for back in range(0, max(0, int(cfg.TENCENT_LOOKBACK_DAYS)) + 1)
+    }
+    candidates: Dict[str, Dict[str, str]] = {}
+    errors = []
+
+    def add_candidate(title: str, url: str, day: str) -> None:
+        if day not in allowed_dates or not url:
+            return
+        key = url.split("#", 1)[0].rstrip("/")
+        if key and key not in candidates:
+            candidates[key] = {"title": title, "url": url, "date": day}
+
+    # 1) Bing first. Keep the original query/filter behavior, but collect all
+    # candidates before fetching bodies so an older Bing hit cannot hide a
+    # newer article from the author page.
     for back in range(0, max(0, int(cfg.TENCENT_LOOKBACK_DAYS)) + 1):
         day = (now - timedelta(days=back)).strftime("%Y%m%d")
-        for base_q in queries:
-            q = f"{base_q} {day}"
+        q = f"{cfg.TENCENT_QUERY} {day}"
+        try:
+            results = await asyncio.to_thread(_bing_search_sync, q, cfg.FETCH_TIMEOUT)
+        except Exception:
+            errors.append('bing')
+            results = []
+        for r in results:
+            t = re.sub(r"\s+", " ", r.get("title", ""))
+            if "腾讯研究院" not in t and "AI速递" not in t:
+                continue
+            if day not in t:
+                continue
+            url = str(r.get("url") or "")
+            if "x-techcon.com/article/" in url or "sohu.com/a/" in url or "mp.weixin.qq.com" in url:
+                add_candidate(t, url, day)
+
+    async def add_author_page() -> None:
+        author_url = str(getattr(cfg, "TENCENT_AUTHOR_URL", "") or "").strip()
+        if not author_url:
+            return
+        try:
+            page = await asyncio.to_thread(_http_get_text, author_url, cfg.FETCH_TIMEOUT)
+        except Exception:
+            errors.append('author')
+            return
+        for cand in _tencent_author_candidates(page, author_url, allowed_dates):
+            add_candidate(cand["title"], cand["url"], cand["date"])
+
+    # 2) No Bing hit, or Bing only found an older issue: one author-page probe.
+    author_probed = False
+
+    async def ensure_author_probed() -> None:
+        nonlocal author_probed
+        if author_probed:
+            return
+        author_probed = True
+        await add_author_page()
+
+    if not candidates or max(c["date"] for c in candidates.values()) < today:
+        await ensure_author_probed()
+
+    tried: set[str] = set()
+
+    async def try_candidates() -> Optional[Dict[str, Any]]:
+        # Before moving from today's candidates to any older issue, probe the
+        # author page once. Bing may have one broken today link while the
+        # author page lists a different, valid today link.
+        while True:
+            pending = next(
+                (
+                    c for c in sorted(candidates.values(), key=lambda c: (c["date"], c["url"]), reverse=True)
+                    if c["url"].split("#", 1)[0].rstrip("/") not in tried
+                ),
+                None,
+            )
+            if pending is None:
+                return None
+            if pending["date"] < today and not author_probed:
+                await ensure_author_probed()
+                continue
+            key = pending["url"].split("#", 1)[0].rstrip("/")
+            tried.add(key)
             try:
-                results = await asyncio.to_thread(_bing_search_sync, q, cfg.FETCH_TIMEOUT)
+                page = await asyncio.to_thread(_http_get_text, pending["url"], cfg.FETCH_TIMEOUT)
             except Exception:
-                results = []
-            for r in results:
-                t = re.sub(r"\s+", " ", r.get("title", ""))
-                if "腾讯研究院" not in t and "AI速递" not in t:
-                    continue
-                if day not in t:
-                    continue
-                # Prefer the x-techcon mirror (stable article HTML); Sohu fallback.
-                if "x-techcon.com/article/" in r["url"] or "sohu.com/a/" in r["url"] or "mp.weixin.qq.com" in r["url"]:
-                    try:
-                        page = await asyncio.to_thread(_http_get_text, r["url"], cfg.FETCH_TIMEOUT)
-                    except Exception:
-                        page = ""
-                    text = _extract_article_text(page, r["url"])
-                    if len(text) < 200:
-                        continue
-                    # Bing/Sohu sometimes append categories to the title
-                    # ("..._模型_Gemini_OpenAI"). Use a clean, stable display name.
-                    display_title = f"{cfg.TENCENT_QUERY} {day}"
-                    return {
-                        "title": display_title,
-                        "url": r["url"],
-                        "date": day,
-                        "text": text,
-                        "source": "腾讯研究院 AI速递（公开镜像）",
-                    }
+                continue
+            text = _extract_article_text(page, pending["url"])
+            if len(text) < 200:
+                continue
+            return {
+                "title": f"{cfg.TENCENT_QUERY} {pending['date']}",
+                "url": pending["url"],
+                "date": pending["date"],
+                "text": text,
+                "source": "腾讯研究院 AI速递（公开镜像）",
+            }
+
+    found = await try_candidates()
+    if found:
+        return found
+    # 3) Bing candidates all failed body validation: still give the author
+    # page one chance if it was not already probed.
+    if not author_probed:
+        await ensure_author_probed()
+        found = await try_candidates()
+        if found:
+            return found
+    if failures is not None and (errors or candidates):
+        failures.append('tencent:正文无效' if candidates else 'tencent:检索异常')
     return None

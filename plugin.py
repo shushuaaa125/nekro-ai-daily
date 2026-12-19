@@ -14,7 +14,7 @@ plugin = NekroPlugin(
         "每日抓取 AI 厂商官方新模型/技术动态，对照腾讯研究院 AI 速递，"
         "输出带来源与置信度的中文日报。"
     ),
-    version="1.1.0",
+    version="1.2.0",
     author="shushu",
     url="",
     webui_path="/panel",
@@ -75,10 +75,10 @@ class AIDailyConfig(ConfigBase):
         description="每隔一段时间只检查官方来源的新条目；只有新模型/大版本/重大能力/价格变动类才推快讯。日报仍保持一天一次。",
     )
     ALERT_INTERVAL_MINUTES: int = Field(
-        default=60,
+        default=10,
         title="快讯检查间隔（分钟）",
-        description="使用独立水位线，不改变日报的抓取时间与去重；建议 30–60 分钟。",
-        ge=15,
+        description="建议 5–15 分钟；只做一次轻量增量抓取，有新候选时才调用模型；有失败待发会独立触发重试。",
+        ge=5,
         le=360,
     )
     ALERT_QUIET_START: int = Field(
@@ -110,6 +110,13 @@ class AIDailyConfig(ConfigBase):
         le=80,
     )
     ENABLE_OFFICIAL: bool = Field(default=True, title="抓取官方来源")
+    TAVILY_API_KEY: str = Field(
+        default="",
+        title="Tavily API Key（可选）",
+        description="仅日报按需检索厂商原文，留空关闭；基础搜索每日最多 8 次、每月最多 300 次。",
+        repr=False,
+        json_schema_extra={"is_secret": True},
+    )
     ENABLE_TENCENT: bool = Field(
         default=True,
         title="对照腾讯研究院 AI 速递",
@@ -119,6 +126,11 @@ class AIDailyConfig(ConfigBase):
         default="腾讯研究院AI速递",
         title="腾讯研究院文章检索词",
         description="默认按「检索词 + YYYYMMDD」搜索，找不到再回退前一天。",
+    )
+    TENCENT_AUTHOR_URL: str = Field(
+        default="https://www.x-techcon.com/author/322.html",
+        title="腾讯研究院速递作者页（Bing 兜底）",
+        description="Bing 搜不到或只搜到旧日期时，从这个公开作者页找最新的腾讯研究院AI速递；留空可关闭兜底。",
     )
     MAX_TENCENT_CHARS: int = Field(
         default=14000,
@@ -138,6 +150,23 @@ class AIDailyConfig(ConfigBase):
         default="",
         title="整理用模型组",
         description="留空使用 NA 当前模型组；也可以填 NA 里配置的模型组名。",
+    )
+    REVIEW_MODEL_GROUP: str = Field(
+        default="GPT",
+        title="贴章审核模型组",
+        description="独立复核每条事件印章；默认用 NA 里的 GPT 模型组（gpt-6.3-astra）。留空则跳过审核，沿用主模型结果。",
+    )
+    REVIEW_ATTEMPTS: int = Field(
+        default=3,
+        ge=1,
+        le=5,
+        title="贴章审核次数",
+        description="同一批条目独立复核几次，再按证据合并；一次可能漏贴，多次可降低波动。",
+    )
+    EVENT_STAMPS_ENABLED: bool = Field(
+        default=False,
+        title="启用事件印章",
+        description="关闭时不显示事件章，也不调用审核模型；日报、周报、快讯文字和卡片仍正常生成。",
     )
     LLM_MAX_TOKENS: int = Field(
         default=3200,

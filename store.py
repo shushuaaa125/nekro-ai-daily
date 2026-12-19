@@ -46,7 +46,8 @@ def _write_json(path: Path, data: Any) -> None:
 
 
 def load_state() -> Dict[str, Any]:
-    return _read_json(data_dir() / "state.json", {})
+    path = data_dir() / 'state.json'
+    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
 
 
 def save_state(state: Dict[str, Any]) -> None:
@@ -156,9 +157,10 @@ def title_fingerprint(title: Any) -> str:
 
 
 def load_seen() -> Dict[str, Any]:
-    data = _read_json(data_dir() / "seen.json", None)
+    path = data_dir() / 'seen.json'
+    data = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
     if not isinstance(data, dict):
-        data = {}
+        raise ValueError('去重数据格式异常')
     if not isinstance(data.get("urls"), dict):
         data["urls"] = {}
     if not isinstance(data.get("titles"), dict):
@@ -171,13 +173,12 @@ def save_seen(seen: Dict[str, Any]) -> None:
 
 
 def load_alert_state() -> Dict[str, Any]:
-    data = _read_json(data_dir() / "alerts_state.json", None)
-    if not isinstance(data, dict):
-        data = {}
-    if not isinstance(data.get("checked"), dict):
-        data["checked"] = {}
-    if not isinstance(data.get("sent"), dict):
-        data["sent"] = {}
+    path = data_dir() / "alerts_state.json"
+    data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    for field, kind in (("checked", dict), ("sent", dict), ("pending", dict),
+                        ("qualified", list), ("outbox", list), ("failed", list)):
+        if not isinstance(data.setdefault(field, kind()), kind):
+            raise ValueError(f"快讯状态异常，停止写入：{field}")
     return data
 
 

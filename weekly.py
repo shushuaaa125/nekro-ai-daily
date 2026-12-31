@@ -170,6 +170,10 @@ async def call_llm(prompt: str, cfg: Any) -> Tuple[str, str]:
     return await report_mod.call_llm(prompt, cfg, system=WEEKLY_SYSTEM)
 
 
+class NoVerifiedRefs(ValueError):
+    """No weekly item references an available candidate."""
+
+
 def validate_weekly(data: Dict[str, Any], candidates: List[Dict[str, Any]], *, allow_fallback: bool = True) -> Dict[str, Any]:
     by_ref = {str(c.get("ref")): c for c in candidates}
     items: List[Dict[str, Any]] = []
@@ -233,7 +237,7 @@ def validate_weekly(data: Dict[str, Any], candidates: List[Dict[str, Any]], *, a
     # If the model returned no usable items, keep deterministic top candidates.
     if not items:
         if not allow_fallback:
-            raise ValueError('周报没有可核验的候选引用')
+            raise NoVerifiedRefs('周报没有可核验的候选引用')
         items = fallback_items(candidates)
     themes = [_short(x, 100) for x in (data.get("themes") or []) if str(x or "").strip()][:4]
     watch = [_short(x, 160) for x in (data.get("watch") or []) if str(x or "").strip()][:3]

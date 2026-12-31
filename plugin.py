@@ -14,7 +14,7 @@ plugin = NekroPlugin(
         "每日抓取 AI 厂商官方新模型/技术动态，对照腾讯研究院 AI 速递，"
         "输出带来源与置信度的中文日报。"
     ),
-    version="1.2.2",
+    version="1.2.3",
     author="shushu",
     url="",
     webui_path="/panel",
@@ -98,7 +98,7 @@ class AIDailyConfig(ConfigBase):
     LOOKBACK_HOURS: int = Field(
         default=48,
         title="官方来源回看小时数",
-        description="无采集进度时的回看范围。后续日报从上次成功采集起点向前重叠 6 小时并去重；快讯按来源分别记录进度。",
+        description="无采集进度时按设定回看；后续日报逐源重叠 6 小时、最长补采 7 天；快讯另计。",
         ge=6,
         le=168,
     )

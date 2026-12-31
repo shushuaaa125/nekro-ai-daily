@@ -20,14 +20,34 @@ details{margin-top:9px}summary{cursor:pointer;color:var(--accent)}
 .history-item{padding:8px 0;border-top:1px solid var(--line)}.history-item:first-child{border-top:0}
 .layout{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(240px,.8fr);gap:16px}@media(max-width:800px){.layout{grid-template-columns:1fr}}
 a{color:var(--accent)}
+.health-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(205px,1fr));gap:10px;margin:12px 0}
+.health-grid>div{padding:12px;border-radius:10px;background:var(--soft)}
+.health-grid strong{display:block;font-size:16px;margin:4px 0}
+.health-days{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.health-days span{flex:1 1 74px;border:1px solid var(--line);border-radius:8px;text-align:center;padding:6px}
+.source-list{border-top:1px solid var(--line);margin-top:14px;padding-top:12px}
+.source-list>summary{font-weight:600}
+.source-row{border-top:1px solid var(--line);padding:8px 0;margin-top:4px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.source-row summary{color:var(--ink)}.source-row b{display:inline-block;min-width:25%}
+.source-row .metrics{float:right;color:var(--muted)}.source-row[open] summary{margin-bottom:5px}
+@media(max-width:760px){.source-row .metrics{display:block;float:none}.source-row b{min-width:0;margin-right:6px}}
 </style>
 </head>
 <body>
 <div class="wrap">
 <header>
-  <div><h1>📡 AI 前沿速递</h1><div class="muted">官方模型发布、能力与提升 · 腾讯研究院 AI 速递对照 · 带置信度日报</div></div>
+  <div><h1>📡 AI 前沿速递</h1><div class="muted">官方一手动态 · 腾讯研究院二手线索 · 向官方追溯</div></div>
   <div class="pills" id="pills"></div>
 </header>
+<section class="card" aria-live="polite">
+  <b>运行健康</b> <button id="refreshHealth" style="padding:3px 9px;margin-left:8px">刷新状态</button>
+  <div id="health" class="small">加载中…</div>
+  <details class="source-list">
+    <summary>官方信源健康 <span id="sourceCount" class="small muted"></span></summary>
+    <p class="small muted">按近 24 小时实际采集轮次统计，重试合并为一轮。平均耗时含抓取和解析，不含排队和退避。展开查看北京时间和最近失败原因。— 表示暂无数据。</p>
+    <div id="sourceRows" class="small"></div>
+  </details>
+</section>
 <div class="card">
   <button class="primary" id="runBtn">立即生成日报</button>
   <button id="pushBtn">生成并推送到聊天</button>
@@ -61,10 +81,44 @@ a{color:var(--accent)}
 const base = location.pathname.replace(/\/panel\/?$/, '');
 const $ = id => document.getElementById(id);
 function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
-function fmtTime(ts){if(!ts)return '—';try{return new Date(ts*1000).toLocaleString('zh-CN',{hour12:false})}catch(e){return String(ts)}}
+function fmtTime(ts){if(!ts)return '—';const d=new Date(Number.isFinite(Number(ts))?Number(ts)*1000:ts);return Number.isNaN(d.getTime())?'—':d.toLocaleString('zh-CN',{hour12:false,timeZone:'Asia/Shanghai'})}
 async function getJson(path,opt){const r=await panelFetch(base+path,opt);let j;try{j=await r.json()}catch(e){throw new Error('HTTP '+r.status)}if(!r.ok||j.ok===false)throw new Error(j.error||('HTTP '+r.status));return j}
+function showHealth(h){
+  if(!h){$('health').textContent='暂未取得健康数据';return}
+  const reasons=Object.entries(h.reasons).map(([k,n])=>`${k} ${n}`).join(' · ');
+  const cells=[['今日日报',h.daily,`今日失败 ${h.daily_failures} 次`],
+    [`周报 · 截至 ${h.period}`,h.weekly,`最近失败日 ${h.weekly_failures} 次`],
+    ['快讯',h.alerts,`待发 ${h.waiting??'—'} 批 · 失败 ${h.failed??'—'} 批`]];
+  $('health').innerHTML='<div class="health-grid">'+cells.map(([k,v,n])=>
+    `<div>${esc(k)}<strong class="${/失败|异常|核实|无记录/.test(v)?'err':''}">${esc(v)}</strong>${esc(n)}</div>`).join('')+'</div>'+
+    (reasons?`<div class="err">快讯失败批次：${esc(reasons)}</div>`:'')+
+    (h.incomplete.length?`<div class="err">最近采集不完整：${esc(h.incomplete.join('、'))}，详见运行状态。</div>`:'')+
+    `<b>过去 7 个完整自然日 · 疑似缺期 ${esc(h.suspected)} 天</b><div class="health-days">`+
+    h.days.map(x=>`<span class="${['无记录','生成失败'].includes(x.status)?'err':''}">${esc(x.date.slice(5))}<br>${esc(x.status)}</span>`).join('')+
+    '</div><div class="muted">按北京时间统计。疑似缺期包括生成失败和无记录；无记录可能是尚未启用或缺少历史数据，不代表漏发。无新增不算缺期。</div>';
+}
+function showSources(rows){
+  const box=$('sourceRows'), count=$('sourceCount');
+  if(!Array.isArray(rows)||!rows.length){count.textContent='· 暂无数据';box.textContent='尚无信源统计。';return}
+  const pending=rows.filter(r=>r.pending).length;
+  count.textContent=`· ${rows.length} 个信源 · ${rows.filter(r=>r.failed>0).length} 个近 24 小时有失败 · ${pending} 个待补采`;
+  const expanded=new Set(Array.from(box.querySelectorAll('details[open]'),el=>el.dataset.id));
+  box.innerHTML=rows.map(r=>{
+    const sampled=r.total>0 && r.failed!=null;
+    const rate=sampled?((r.total-r.failed)*100/r.total).toFixed(1)+'%':'—';
+    const avg=Number.isFinite(r.avg_ms)?Math.round(r.avg_ms)+' ms':'—';
+    const recovery=Number.isFinite(r.recovery_s)?(r.recovery_s>=60?(r.recovery_s/60).toFixed(1)+' 分钟':Math.round(r.recovery_s)+' 秒'):'—';
+    const metrics=`成功率 ${rate} · 失败 ${sampled?r.failed+'/'+r.total:'—'} · 平均 ${avg}`;
+    const state=[r.status||'暂无记录',r.pending?'待补采':''].filter(Boolean).join(' · ');
+    return `<details class="source-row" data-id="${esc(r.id)}"${expanded.has(r.id)?' open':''}><summary><b>${esc(r.name||r.id)}</b> <span class="${r.streak>0||r.pending?'err':''}">${esc(state)}</span> <span class="metrics">${esc(metrics)}</span></summary>`+
+      `<div>最近成功：${esc(fmtTime(r.last_ok))} · 连续失败：${esc(r.streak??'—')} 次 · 上次恢复用时：${esc(recovery)}</div>`+
+      `<div>最近失败：${esc(fmtTime(r.last_fail))} · 原因：${esc(r.error||'—')}</div></details>`;
+  }).join('');
+}
 async function loadStatus(){
   const d=await getJson('/api/status');
+  showHealth(d.health);
+  showSources(d.source_health);
   $('pills').innerHTML = [
     `自动生成 ${d.auto_generate?'开':'关'}`, `每日 ${d.push_time}`, `自动推送 ${d.auto_push?'开':'关'}`,
     `周报 ${d.weekly_enabled?('周'+'一二三四五六日'[d.weekly_weekday-1]+' '+d.weekly_time):'关'}`,
@@ -72,7 +126,7 @@ async function loadStatus(){
   ].map(x=>`<span class="pill">${esc(x)}</span>`).join('');
   const st=d.state||{};
   $('statusBody').innerHTML = [
-    ['上次成功', st.last_success_ts?fmtTime(st.last_success_ts):'—'],
+    ['上次完整日报', st.last_success_ts?fmtTime(st.last_success_ts):'—'],
     ['上次尝试', st.last_attempt_ts?fmtTime(st.last_attempt_ts):'—'],
     ['上次推送', st.last_push_date?`${st.last_push_date} ${st.last_push_ts?fmtTime(st.last_push_ts):''}`:'—'],
     ['最新日报', d.latest_date||'—'],
@@ -84,7 +138,7 @@ async function loadStatus(){
     ['日报待补发目标', d.daily_pending_targets||0],
     ['最近耗尽重试', d.daily_failed_date?`${d.daily_failed_date} · ${d.daily_failed_targets} 个目标`:'无记录'],
     ['快讯来源异常', (st.last_alert_source_errors||[]).join('、')||'无记录'],
-    ['快讯待发 / 失败批次', `${st.last_alert_outbox_count||0} / ${st.last_alert_failed_count||0}`],
+    ['上次快讯检查', fmtTime(st.last_alert_attempt_ts)],
   ].map(([k,v])=>`<div><span class="muted">${esc(k)}：</span>${esc(v)}</div>`).join('') +
   (st.last_error?`<div class="err" style="margin-top:6px">上次错误：${esc(st.last_error)}</div>`:'') +
   (st.last_push_error?`<div class="err" style="margin-top:6px">推送错误：${esc(st.last_push_error)}</div>`:'') +
@@ -131,7 +185,9 @@ async function runWeekly(push){
   }catch(e){$('weeklyResult').innerHTML='<span class="err">失败：'+esc(e.message)+'</span>'}finally{$('weeklyRunBtn').disabled=false;$('weeklyPushBtn').disabled=false}
 }
 $('weeklyRunBtn').onclick=()=>runWeekly(false); $('weeklyPushBtn').onclick=()=>{if(confirm('生成周报并推送到配置的聊天？'))runWeekly(true)};
-loadStatus().catch(e=>{$('statusBody').textContent='读取状态失败：'+e.message});loadSubscriptions();loadLatest();loadHistory();loadWeekly();
+function refreshStatus(){return loadStatus().catch(()=>{showSources(null);$('health').textContent=$('statusBody').textContent='读取状态失败，请重新登录或稍后重试。'})}
+$('refreshHealth').onclick=refreshStatus;
+refreshStatus();loadSubscriptions();loadLatest();loadHistory();loadWeekly();
 </script>
 </body>
 </html>

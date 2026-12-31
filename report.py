@@ -16,12 +16,12 @@ SYSTEM = (
     "只输出一个 JSON 对象，不要 Markdown 代码块，不要解释。"
 )
 
-PROMPT = """今天是 {date}（Asia/Shanghai）。请把下面「官方来源」与「腾讯研究院 AI速递」对照，生成今天的 AI 前沿技术/模型速递。
+PROMPT = """今天是 {date}（Asia/Shanghai）。请以「官方来源」为事实底座，另把「腾讯研究院 AI速递」作为二手线索，生成今天的 AI 前沿技术/模型速递。
 
 要求：
 1. 优先整理「模型厂家发布了什么新模型/新版本」，写清楚：能做什么、相比什么提升了什么。官方来源是 primary evidence。
 2. 官方来源支持的条目放进 items；官方 + 腾讯研究院都提到的，在 tencent_quote 里摘录腾讯研究院原文的一小段（尽量逐字）。
-3. 只在腾讯研究院出现、找不到官方来源的，放进 tencent_only，并在 tencent_quote 摘录原文；不要假装是官方确认。
+ 3. 只在腾讯研究院出现、找不到官方来源的，放进 tencent_only，并在 tencent_quote 摘录原文；不要假装是官方确认。腾讯线索需要向官方追溯，不要求官方条目反过来等待腾讯报道。
 4. 腾讯研究院说“传闻/尚未确认/预计”的内容，放进 unverified，不要放进 items 当成事实。
 5. 只使用材料里的链接；不要自己构造 URL；model_name 要写具体的模型名或官方公告标题，不用泛称。
 6. 最多 8 条 items（优先 new_model / upgrade，其次 official_tech），tencent_only 最多 4 条，unverified 最多 3 条。没有就返回空数组。
@@ -62,7 +62,7 @@ PROMPT = """今天是 {date}（Asia/Shanghai）。请把下面「官方来源」
 ===== 官方来源（编号 → 厂家、来源、标题、日期、链接、摘要）=====
 {official_block}
 
-===== 腾讯研究院 AI速递（用于对照；不是官方来源）=====
+===== 腾讯研究院 AI速递（二手线索；用于追溯官方，不是官方来源）=====
 {tencent_block}
 """
 
@@ -362,13 +362,13 @@ def render_report(report: Dict[str, Any], date: str, official: List[Dict[str, An
     other = [it for it in items if not conf_mod.is_official(it.get("confidence"))]
     lines: List[str] = []
     lines.append(f"📡 AI 前沿速递 · {date}")
-    lines.append("官方来源：OpenAI / DeepMind / Anthropic / DeepSeek / 阿里云百炼等；对照：腾讯研究院 AI 速递。")
+    lines.append("官方来源是事实底座；腾讯研究院 AI 速递仅作二手线索，只有腾讯提及的内容需要继续追溯官方。")
     if tencent:
         t_title = str(tencent.get("title") or "")
         t_date = str(tencent.get("date") or "")
-        lines.append(f"对照文章：{t_title}" + ("" if t_date and t_date in t_title else f"（{t_date}）" if t_date else ""))
+        lines.append(f"二手线索文章：{t_title}" + ("" if t_date and t_date in t_title else f"（{t_date}）" if t_date else ""))
     else:
-        lines.append("对照文章：今天未检索到腾讯研究院 AI 速递；以下官方内容均为官方一手。")
+        lines.append("今天未检索到腾讯研究院线索；以下官方内容仍可独立作为官方一手。")
     if report.get("headline"):
         lines.append(f"标题：{report['headline']}")
     if report.get("overview"):
@@ -404,7 +404,7 @@ def render_report(report: Dict[str, Any], date: str, official: List[Dict[str, An
         for it in other:
             add_item(idx, it, it.get("confidence_label") or "参考"); idx += 1
     if report.get("tencent_only"):
-        lines.append("━━━━━━ 腾讯研究院其他速递（仅二手，待官方确认）━ 中 ━━━━━━")
+        lines.append("━━━━━━ 腾讯研究院线索（仅二手，向官方追溯）━ 中 ━━━━━━")
         for t in report["tencent_only"]:
             mark = "【★ 值得关注 · 待核实】" if t.get("attention") else ""
             lines.append(f"{idx}. {mark}{t.get('title')}：{t.get('summary')}")
@@ -425,7 +425,7 @@ def render_report(report: Dict[str, Any], date: str, official: List[Dict[str, An
     if not items and not report.get("tencent_only"):
         lines.append("今天没有检索到可靠的新模型发布或官方技术更新。")
     lines.append("━━━━━━━━━━━━━━━━━━")
-    lines.append(conf_mod.DESCRIPTION)
+    lines.append("口径：官方来源=厂家官网/RSS/官方更新日志，是事实底座；腾讯研究院=二手线索，只有腾讯单独提及的内容需向官方核验；官方动态不以腾讯是否报道为成立条件。")
     lines.append(f"整理模型组：{model_group}")
     return "\n".join(lines).strip()
 

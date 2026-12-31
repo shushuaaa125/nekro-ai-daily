@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Body
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
-from . import service, store
+from . import health, service, source_stats, sources, store
 from .panel_auth import panel_page, protected_router
 from .plugin import get_config, plugin
 
@@ -32,8 +33,15 @@ def create_router() -> APIRouter:
         latest = store.load_latest() or {}
         latest_weekly = store.load_latest_weekly() or {}
         subs = store.load_subscriptions().get("chats") or {}
+        try:
+            queue = store.load_alert_state()
+        except (OSError, ValueError, AttributeError):
+            queue = None
         return {
             "ok": True,
+            "health": health.snapshot(cfg, state, latest, latest_weekly, datetime.now(service.TZ),
+                                      store.find_report, queue),
+            "source_health": source_stats.summary(sources.OFFICIAL_SOURCES, state, queue),
             "enabled": bool(cfg.ENABLED),
             "daily_pending_targets": sum(len(j.get('targets', [])) for j in state.get('daily_outbox', [])),
             "daily_failed_targets": len((state.get('daily_failed_delivery') or {}).get('targets', [])),

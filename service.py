@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from urllib.parse import urlsplit
 import shutil
 import re
 import time
@@ -34,6 +36,36 @@ def chat_keys(cfg: Any, kind: str = "daily") -> List[str]:
     return list(dict.fromkeys(keys))
 
 
+ALERT_REASONS = (
+    '投递超时', '网络异常', '权限不足', '会话不可用', '消息限流',
+    '卡片异常', '投递失败', '订阅已取消', '无目标', '快讯已过期', '时间无效',
+)
+
+
+def _delivery_reason(exc: Any = None, error_text: str = '') -> str:
+    if error_text in ALERT_REASONS:
+        return error_text
+    status = getattr(exc, 'status_code', None)
+    if type(status) is int and status in (401, 403, 408, 429, 504, 524):
+        return '权限不足' if status in (401, 403) else '消息限流' if status == 429 else '投递超时'
+    text = f'{type(exc).__name__ if exc else ""} {error_text}'.lower()
+    if 'timeout' in text or 'timed out' in text or '超时' in text:
+        return '投递超时'
+    if any(x in text for x in ('permission', 'forbidden', 'unauthorized', '权限')):
+        return '权限不足'
+    if any(x in text for x in ('ratelimit', 'rate limit', '429', '限流')):
+        return '消息限流'
+    if any(x in text for x in ('session', 'chat', '会话')):
+        return '会话不可用'
+    if any(x in text for x in ('network', 'connection', 'dns', '网络')):
+        return '网络异常'
+    if any(x in text for x in ('card', 'image', 'upload', '卡片')):
+        return '卡片异常'
+    if any(x in text for x in ('cancel', 'unsubscribe', '取消订阅')):
+        return '订阅已取消'
+    return '投递失败'
+
+
 async def push_text(text: str, cfg: Any, keys: Optional[List[str]] = None) -> List[str]:
     """Push report text to configured chats. Returns a list of error strings."""
     keys = list(keys) if keys is not None else chat_keys(cfg)
@@ -48,13 +80,14 @@ async def push_text(text: str, cfg: Any, keys: Optional[List[str]] = None) -> Li
         try:
             ctx = await AgentCtx.create_by_chat_key(chat_key=key)
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"{key}: 找不到会话 {type(exc).__name__}: {exc}")
+            reason = _delivery_reason(exc)
+            errors.append('会话不可用' if reason == '投递失败' else reason)
             continue
         for i, chunk in enumerate(chunks, 1):
             try:
                 await message_api.send_text(key, chunk, ctx, record=False)
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"{key} [{i}/{len(chunks)}]: {type(exc).__name__}: {exc}")
+                errors.append(_delivery_reason(exc))
                 break
     return errors
 
@@ -130,17 +163,36 @@ async def push_card(card_path: Any, cfg: Any, keys: Optional[List[str]] = None) 
             # to USER_UPLOAD_DIR/<chat_key>/<name>.
             await message_api.send_image(key, f"/app/uploads/{dest.name}", ctx, record=False)
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"{key}: {type(exc).__name__}: {exc}")
+            errors.append(_delivery_reason(exc))
+    return errors
+
+
+async def _push_queued(job, cfg, target, persist):
+    # Keep acknowledgements outside the public report, separated by recipient.
+    progress = job.setdefault('delivery_progress', {})
+    done = progress.setdefault(target, [])
+    payload = dict(job['report'], _delivery=(done, persist))
+    errors = await push_report(payload, cfg, keys=[target])
+    if not errors:
+        progress.pop(target, None)
     return errors
 
 
 async def push_report(report: Dict[str, Any], cfg: Any, keys: Optional[List[str]] = None) -> List[str]:
+    done, persist = report.pop('_delivery', ([], lambda: None))
+    def ack(part):
+        done.append(part)
+        persist()
     style = str(getattr(cfg, "PUSH_STYLE", "card") or "card")
     if style not in ("card", "text", "both"):
         return ["无效的推送形式，未发送"]
+    if report.get('official_index'):
+        style = 'text'
     if keys is None:
         kind = "weekly" if str(report.get("report_type") or "") == "weekly" else "daily"
         keys = chat_keys(cfg, kind)
+    if not keys:
+        return ['无目标']
     errors: List[str] = []
     card_paths = _card_paths(report)
     card_ok = False
@@ -153,21 +205,37 @@ async def push_report(report: Dict[str, Any], cfg: Any, keys: Optional[List[str]
                 if report.get("report_type") == "weekly":
                     store.save_weekly(report, str(report.get("period_end") or report.get("date") or ""))
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"card: {type(exc).__name__}: {exc}")
+                errors.append('卡片异常')
         if card_paths and all(p.exists() for p in card_paths):
             card_errors: List[str] = []
-            for card_path in card_paths:
-                card_errors.extend(await push_card(card_path, cfg, keys=keys))
+            for i, card_path in enumerate(card_paths):
+                part = f'card:{i}'
+                if part in done:
+                    continue
+                result = await push_card(card_path, cfg, keys=keys)
+                if not result:
+                    ack(part)
+                card_errors.extend(result)
             errors.extend(card_errors)
             card_ok = not card_errors
-    if style in ("text", "both"):
-        errors.extend(await push_text(str(report.get("text") or ""), cfg, keys=keys))
-    elif style == "card" and not card_ok:
-        # Don't lose the report if image generation/sending fails.
-        fallback_errors = await push_text(str(report.get("text") or ""), cfg, keys=keys)
-        if len(keys) == 1 and not fallback_errors:
+    if style in ('text', 'both') or not card_ok:
+        text = str(report.get('text') or '')
+        if not text.strip():
+            return errors or ['投递失败']
+        chunks = report_mod.split_for_push(text, int(getattr(cfg, 'PUSH_CHUNK_CHARS', 1400)))
+        text_errors = []
+        for i, chunk in enumerate(chunks):
+            part = f'text:{i}'
+            if part in done:
+                continue
+            result = await push_text(chunk, cfg, keys=keys)
+            if result:
+                text_errors.extend(result)
+                break
+            ack(part)
+        if style == 'card' and not text_errors:
             return []
-        errors.extend(fallback_errors)
+        errors.extend(text_errors)
     return errors
 
 
@@ -257,6 +325,60 @@ def _generation_due(state, day, ts):
     )
 
 
+def _daily_scan_plan(state, now, cfg, since):
+    """Freeze per-source UTC instants with the input, not the eventual retry time."""
+    floor = now - timedelta(days=7)
+    initial = now - timedelta(hours=min(168, max(6, int(getattr(cfg, 'LOOKBACK_HOURS', 48)))))
+    default = max(floor, since) if since and since <= now else initial
+    cursors = state.get('daily_source_cursors') or {}
+    floors = state.get('daily_source_floors') or {}
+    pending = set(state.get('daily_source_pending') or [])
+    # Before the upgrade a partially successful report could advance the global
+    # cursor past a failed source. Recover the original lookback on first use.
+    legacy_errors = {str(v).split(':')[0] for v in state.get('daily_source_errors') or []}
+    starts = {}
+    for source in sources.OFFICIAL_SOURCES:
+        name = source['id']
+        start = default
+        if name in pending or name in legacy_errors or cursors:
+            start = min(default, initial)
+        try:
+            if name in cursors:
+                cursor = datetime.fromtimestamp(float(cursors[name]), TZ)
+                if cursor <= now:
+                    start = cursor - timedelta(hours=6)
+            elif name in floors:
+                anchor = datetime.fromtimestamp(float(floors[name]), TZ)
+                if anchor <= now:
+                    start = anchor
+        except (OverflowError, TypeError, ValueError, OSError):
+            pass
+        starts[name] = max(floor, start)
+    plan = {'starts': {k: dt.timestamp() for k, dt in starts.items()},
+            'end': now.timestamp(), 'blocked': list(starts)}
+    return plan, starts
+
+
+def _record_daily_scan(state, plan, complete):
+    if not plan:
+        return
+    # Preserve any missing first-ever cursor as a separate recovery floor. A
+    # model failure/index is not a successful scan commit, even for healthy feeds.
+    cursors = state.setdefault('daily_source_cursors', {})
+    floors = state.setdefault('daily_source_floors', {})
+    pending = set(plan['blocked'])
+    if not complete:
+        pending.update(state.get('daily_source_pending') or [])
+        pending.update(plan.get('with_items', []))
+    for name, start in plan['starts'].items():
+        if complete and name not in pending:
+            cursors[name] = plan['end']
+            floors.pop(name, None)
+        elif name not in cursors:
+            floors[name] = start
+    state['daily_source_pending'] = sorted(pending.intersection(plan['starts']))
+
+
 def _commit_daily():
     # Replayable after interruption: publish history before marking any evidence seen.
     state = store.load_state()
@@ -270,8 +392,11 @@ def _commit_daily():
     _mark_report_seen(seen, report, day)
     seen['updated_at'] = report['generated_at']
     store.save_seen(seen)
-    state.update(last_run_date=day, last_report_date=day, last_error='', daily_failures=0,
-                 last_success_ts=datetime.fromisoformat(report['generated_at']).timestamp())
+    state.update(last_run_date=day, last_report_date=day, last_error='', daily_failures=0)
+    # The index may omit candidates. Keep the previous full scan watermark.
+    if not report.get('official_index'):
+        state['last_success_ts'] = datetime.fromisoformat(report['generated_at']).timestamp()
+    _record_daily_scan(state, job.pop('source_scan', None), not report.get('official_index'))
     for key in ('daily_commit', 'daily_retry_input', 'last_failure_ts', 'daily_failure_date'):
         state.pop(key, None)
     if job['push']:
@@ -293,7 +418,8 @@ async def _deliver_daily(cfg, now):
             if day != now.date().isoformat() or key not in chat_keys(cfg, 'daily'):
                 continue
             try:
-                result = await asyncio.wait_for(push_report(job['report'], cfg, keys=[key]), 90)
+                result = await asyncio.wait_for(_push_queued(job, cfg, key, lambda: store.save_state(
+                    {**store.load_state(), 'daily_outbox': queue})), 90)
             except Exception:
                 result = ['投递异常']
             if not result:
@@ -321,6 +447,54 @@ async def _deliver_daily(cfg, now):
     return errors
 
 
+def _failure_reason(stage: str, exc: Exception) -> str:
+    # Only emit controlled labels and validated HTTP status codes, never provider text.
+    if stage == '模型接口':
+        status = getattr(exc, 'status_code', None)
+        if type(status) is int and 400 <= status <= 599:
+            label = '接口超时' if status in (408, 504, 524) else stage
+            return f'{label} HTTP {status}'
+        if isinstance(exc, TimeoutError) or type(exc).__name__ == 'APITimeoutError':
+            return '接口超时'
+        return '模型接口调用失败'
+    if stage == 'JSON 提取':
+        return 'JSON 语法错误' if isinstance(exc, json.JSONDecodeError) else '未提取到完整 JSON 对象'
+    if isinstance(exc, weekly_mod.NoVerifiedRefs):
+        return '周报无有效候选引用'
+    return stage
+
+
+def _is_transient_model_error(exc: Exception) -> bool:
+    status = getattr(exc, 'status_code', None)
+    return (
+        type(status) is int and status in (408, 429, 500, 502, 503, 504, 524)
+    ) or isinstance(exc, TimeoutError) or type(exc).__name__ == 'APITimeoutError'
+
+
+def _index_entries(official, now, limit):
+    hosts = {s['id']: urlsplit(s['url']).hostname for s in sources.OFFICIAL_SOURCES}
+    selected = []
+    text = f'AI 前沿速递 · {now:%Y-%m-%d} · 官方索引（模型整理未完成）'
+    for item in official:
+        host = hosts.get(item.get('source_id'))
+        url = str(item.get('url') or '')
+        title = sources.clean_text(item.get('title'))
+        published = sources._parse_dt(item.get('published'))
+        if not host or item.get('trace_key') or not title or not item.get('ref'):
+            continue
+        if not published or published > now or not url.startswith(f'https://{host}/'):
+            continue
+        if re.search(r'[\s\\\[\]]', url) or '[cq:' in title.lower():
+            continue
+        block = f'\n\n{title[:120]}\n{url}'
+        if len(text + block) <= limit:
+            selected.append({**item, 'summary': '', 'title': title[:120]})
+            text += block
+        if len(selected) == 10:
+            break
+    return selected, text
+
+
 async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag: bool = True) -> Dict[str, Any]:
     """Generate a report now (serialized). Raises on unrecoverable errors."""
     async with _RUN_LOCK:
@@ -335,9 +509,12 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
             raise RuntimeError('本期日报仍有待投递目标，暂不重复生成')
         state["last_attempt_ts"] = now.timestamp()
         store.save_state(state)
+        scan = None
         try:
             seen = _ensure_seen_initialized(store.load_seen())
             previous = store.find_report(date_str) or {}
+            if previous.get('official_index'):
+                return {'ok': True, 'date': date_str, 'skipped': True, 'report': previous}
             if previous.get('llm_error') or previous.get('model_group') == 'fallback':
                 previous = {}
             saved = state.get('daily_retry_input') or {}
@@ -353,11 +530,22 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
             official = saved.get('official', []) if cfg.ENABLE_OFFICIAL else []
             if saved:
                 now = datetime.fromisoformat(saved['started_at'])
+                if cfg.ENABLE_OFFICIAL:
+                    scan = saved.get('source_scan')
             if cfg.ENABLE_OFFICIAL and not saved:
                 failed_sources: List[str] = []
-                if since:
-                    since -= timedelta(hours=6)
-                official = await sources.collect_official(cfg, now, since=since, failed_sources=failed_sources)
+                if since and since <= now:
+                    since = max(now - timedelta(days=7), since - timedelta(hours=6))
+                else:
+                    since = None
+                scan, starts = _daily_scan_plan(state, now, cfg, since)
+                has_source_state = state.get('daily_source_cursors') or state.get('daily_source_floors')
+                per_source = {}
+                if has_source_state or (since and any(v != since for v in starts.values())):
+                    per_source['source_starts'] = starts
+                official = await sources.collect_official(cfg, now, since=since, failed_sources=failed_sources, **per_source)
+                blocked = {str(e).split(':')[0] for e in failed_sources}
+                scan['blocked'] = sorted(blocked.intersection(starts))
                 state['daily_source_errors'] = failed_sources
                 if not official and failed_sources:
                     raise RuntimeError('官方来源未完整获取且无官方候选，暂缓发布')
@@ -366,7 +554,13 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
                     it for it in official
                     if store.official_fingerprint(it.get("url"), it.get("title")) not in seen_urls
                 ]
-                official = sources._rank_entries(official, cfg.MAX_OFFICIAL_ENTRIES)
+                scan['with_items'] = sorted({it.get('source_id') for it in official if it.get('source_id') in starts})
+                ranked = sources._rank_entries(official, cfg.MAX_OFFICIAL_ENTRIES)
+                if len(ranked) < len(official):
+                    selected = {id(it) for it in ranked}
+                    blocked.update(it.get('source_id') for it in official if id(it) not in selected)
+                    scan['blocked'] = sorted(blocked.intersection(starts))
+                official = ranked
             tencent = saved.get('reference') if cfg.ENABLE_TENCENT else None
             if cfg.ENABLE_TENCENT and not saved:
                 if not cfg.ENABLE_OFFICIAL:
@@ -377,7 +571,10 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
                     raise RuntimeError('来源未完整获取，暂缓发布')
                 if trigger == 'auto':
                     current = store.load_state()
+                    dates = list(current.get('daily_no_news_dates') or [])
+                    current['daily_no_news_dates'] = list(dict.fromkeys(dates + [date_str]))[-14:]
                     current.update(daily_no_news_date=date_str, daily_source_errors=[], last_error='', daily_failures=0)
+                    _record_daily_scan(current, scan, True)
                     for key in ('daily_retry_input', 'last_failure_ts', 'daily_failure_date'):
                         current.pop(key, None)
                     store.save_state(current)
@@ -405,14 +602,22 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
                 if stats['requests'] or stats['errors'] or stats['verified']:
                     plugin.logger.info(f"[ai_daily] 溯源：搜索 {stats['requests']}，回源通过 {stats['verified']}，异常 {stats['errors']}")
             prompt = report_mod.build_prompt(date_str, official, editorial, cfg)
+            if saved.get('repair'):
+                prompt += ('\n上次输出未通过校验。仅返回完整 JSON 对象，items、tencent_only、unverified 均为数组。'
+                           '官方引用只能使用本次候选的编号；不确定的条目不要编造。')
             llm_error = ""
             group_name = ""
             raw_json = ""
+            index_text = ''
+            stage = '模型接口'
             try:
                 raw_json, group_name = await asyncio.wait_for(report_mod.call_llm(prompt, cfg), timeout=240)
+                stage = 'JSON 提取'
                 data = report_mod._extract_json(raw_json)
+                stage = '缺少条目数组'
                 if not any(isinstance(data.get(k), list) for k in ('items','tencent_only','unverified')):
                     raise ValueError('日报缺少条目数组')
+                stage = '条目校验异常'
                 if reused or (removed and not editorial):
                     data['tencent_only'] = []
                     data['unverified'] = []
@@ -426,10 +631,28 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
                     any(data.get(k) for k in ('items','tencent_only','unverified')) or
                     not all(data.get(k) == [] for k in ('items','tencent_only','unverified'))
                 ):
+                    stage = ('无可核验条目或引用' if any(data.get(k) for k in ('items','tencent_only','unverified'))
+                             else '空结果缺少完整数组')
                     raise ValueError("模型没有产出可验证的条目")
             except Exception as exc:  # noqa: BLE001
-                state['daily_retry_input'] = dict(date=date_str, started_at=now.isoformat(), official=official, reference=tencent)
-                raise RuntimeError(f'日报整理失败（{type(exc).__name__}），未发布') from exc
+                transient = stage == '模型接口' and _is_transient_model_error(exc)
+                streak = saved.get('transient', 0) + 1 if transient and trigger == 'auto' else 0
+                entries = []
+                if (streak == 3 and state.get('daily_failures') == 2 and not previous
+                        and state.get('daily_failure_date') == date_str and cfg.ENABLE_OFFICIAL):
+                    entries, index_text = _index_entries(official, now, int(cfg.MAX_REPORT_CHARS))
+                if entries:
+                    llm_error = _failure_reason(stage, exc)
+                    group_name = 'fallback'
+                    official, tencent = entries, None
+                    validated = report_mod.fallback_report(entries, None)
+                    validated['overview'] = '模型整理未完成，仅列出官方原始标题及链接。'
+                    plugin.logger.warning(f'[ai_daily] 模型不可用，使用官方索引降级：{llm_error}')
+                else:
+                    state['daily_retry_input'] = dict(date=date_str, started_at=now.isoformat(), official=official,
+                                                     reference=tencent, transient=streak, repair=stage != '模型接口',
+                                                     source_scan=scan)
+                    raise RuntimeError(f'日报整理失败（{_failure_reason(stage, exc)}），未发布') from None
 
             # A Tencent article can repeat yesterday's items; drop anything whose
             # title fingerprint was already reported.
@@ -450,7 +673,7 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
             if not any(validated.get(k) for k in ('items', 'tencent_only', 'unverified')):
                 return no_news()
 
-            if bool(getattr(cfg, "EVENT_STAMPS_ENABLED", False)):
+            if not index_text and bool(getattr(cfg, "EVENT_STAMPS_ENABLED", False)):
                 review_model, review_error = await event_review.review_event_types(
                     validated.get("items") or [], official, cfg
                 )
@@ -464,7 +687,7 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
                     it["event_type"] = ""
                     it["version_label"] = ""
             official, tencent = _merge_today(previous, validated, official, tencent)
-            text = report_mod.render_report(validated, date_str, official, tencent, group_name)
+            text = index_text or report_mod.render_report(validated, date_str, official, tencent, group_name)
             text = report_mod.truncate(text, int(cfg.MAX_REPORT_CHARS))
             report = {
                 "ok": True,
@@ -474,6 +697,7 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
                 "trigger": trigger,
                 "model_group": group_name,
                 "llm_error": llm_error,
+                "official_index": bool(index_text),
                 "event_review_model": review_model,
                 "event_review_error": review_error,
                 "event_review_pending_count": 0 if not bool(getattr(cfg, "EVENT_STAMPS_ENABLED", False)) else sum(
@@ -502,7 +726,7 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
                 "text": text,
             }
             try:
-                card_paths = card_mod.render_cards(report, store.data_dir())
+                card_paths = [] if index_text else card_mod.render_cards(report, store.data_dir())
                 report["card_files"] = [str(p.relative_to(store.data_dir())) for p in card_paths]
                 report["card_file"] = report["card_files"][0] if report["card_files"] else ""
             except Exception as exc:  # noqa: BLE001
@@ -511,7 +735,7 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
                 plugin.logger.warning(f"[ai_daily] 卡片渲染失败，将只发文字: {type(exc).__name__}: {exc}")
             targets = chat_keys(cfg, 'daily') if push else []
             current = store.load_state()
-            current['daily_commit'] = dict(report=report, push=push, targets=targets)
+            current['daily_commit'] = dict(report=report, push=push, targets=targets, source_scan=scan)
             current['daily_source_errors'] = state.get('daily_source_errors', [])
             store.save_state(current)
             _commit_daily()
@@ -538,6 +762,7 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
             current = store.load_state()
             if current.get('daily_commit') or current.get('last_success_ts') != state.get('last_success_ts'):
                 raise
+            _record_daily_scan(current, scan, False)
             if trigger == 'auto':
                 current['daily_failures'] = 1 + (current.get('daily_failures', 0) if current.get('daily_failure_date') == date_str else 0)
                 current['daily_failure_date'] = date_str
@@ -551,7 +776,31 @@ async def run_once(push: bool = False, trigger: str = "manual", ignore_auto_flag
             raise
 
 
-async def run_weekly_once(push: bool = False, trigger: str = "manual") -> Dict[str, Any]:
+def _weekly_due(cfg, now, state):
+    """Return the target Sunday. Only new, explicitly recorded failures carry over."""
+    offset = (now.isoweekday() - int(cfg.WEEKLY_WEEKDAY)) % 7
+    scheduled = now.replace(hour=int(cfg.WEEKLY_HOUR), minute=int(cfg.WEEKLY_MINUTE),
+                            second=0, microsecond=0)
+    if offset > 1 or now < scheduled:
+        return None
+    run_day = now.date() - timedelta(days=offset)
+    end = run_day - timedelta(days=run_day.isoweekday())
+    period = end.isoformat()
+    if offset and state.get('weekly_retry_period') != period:
+        return None
+    if (state.get('weekly_completed_period') == period or state.get('last_weekly_push_date') == period
+            or state.get('last_weekly_run_date') == run_day.isoformat() and not state.get('weekly_completed_period')):
+        return None
+    failed = state.get('weekly_failure_date')
+    if failed in (run_day.isoformat(), now.date().isoformat()):
+        if now.timestamp() - float(state.get('last_weekly_failure_ts') or 0) < 1800:
+            return None
+        if failed == now.date().isoformat() and state.get('weekly_failures', 0) >= (1 if offset else 3):
+            return None
+    return end
+
+
+async def run_weekly_once(push: bool = False, trigger: str = "manual", *, scheduled=False) -> Dict[str, Any]:
     """Aggregate the previous completed calendar week (Mon-Sun) into a weekly report."""
     async with _RUN_LOCK:
         cfg = get_config()
@@ -561,9 +810,19 @@ async def run_weekly_once(push: bool = False, trigger: str = "manual") -> Dict[s
         # partial week"; this keeps weekly and same-day daily from overlapping.
         this_monday = today - timedelta(days=today.isoweekday() - 1)
         end_day = this_monday - timedelta(days=1)
+        state = store.load_state()
+        if scheduled:
+            end_day = _weekly_due(cfg, now, state)
+            if not end_day:
+                return {'ok': True, 'skipped': True}
+            push = bool(getattr(cfg, 'WEEKLY_AUTO_PUSH', True))
+        period = end_day.isoformat()
+        if trigger == 'auto' and (state.get('weekly_completed_period') == period
+                                  or state.get('last_weekly_push_date') == period
+                                  or store.find_weekly(period)):
+            return {'ok': True, 'skipped': True}
         start_day = end_day - timedelta(days=6)
         dates = [(start_day + timedelta(days=i)).isoformat() for i in range(7)]
-        state = store.load_state()
         state["last_weekly_attempt_ts"] = now.timestamp()
         store.save_state(state)
         try:
@@ -604,14 +863,18 @@ async def run_weekly_once(push: bool = False, trigger: str = "manual") -> Dict[s
             prompt = weekly_mod.build_prompt(candidates)
             llm_error = ""
             group_name = ""
+            stage = '模型接口'
             try:
                 raw_json, group_name = await asyncio.wait_for(weekly_mod.call_llm(prompt, cfg), timeout=240)
+                stage = 'JSON 提取'
                 data = report_mod._extract_json(raw_json)
+                stage = '缺少条目数组' if not isinstance(data.get('items'), list) else '条目数组为空'
                 if not isinstance(data.get('items'), list) or not data['items']:
                     raise ValueError('周报缺少有效条目')
+                stage = '条目校验异常'
                 validated = weekly_mod.validate_weekly(data, candidates, allow_fallback=False)
             except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(f'周报整理失败（{type(exc).__name__}），未发布') from exc
+                raise RuntimeError(f'周报整理失败（{_failure_reason(stage, exc)}），未发布') from None
             if bool(getattr(cfg, "EVENT_STAMPS_ENABLED", False)):
                 review_model, review_error = await event_review.review_event_types(
                     validated.get("items") or [], [], cfg
@@ -664,6 +927,9 @@ async def run_weekly_once(push: bool = False, trigger: str = "manual") -> Dict[s
             state = store.load_state()
             state.pop('last_weekly_failure_ts', None)
             state.pop('weekly_failure_date', None)
+            state.pop('weekly_retry_period', None)
+            state['weekly_completed_period'] = period
+            state.pop('last_weekly_push_error', None)
             state['weekly_failures'] = 0
             state.update(
                 {
@@ -675,7 +941,14 @@ async def run_weekly_once(push: bool = False, trigger: str = "manual") -> Dict[s
             )
             push_errors: List[str] = []
             if push:
-                push_errors = await push_report(weekly_report, cfg)
+                # Persist before sending: an interrupted delivery needs manual reconciliation.
+                state['last_weekly_push_error'] = f'{period} 投递结果待确认'
+                store.save_state(state)
+                try:
+                    push_errors = await push_report(weekly_report, cfg)
+                except Exception:
+                    push_errors = ['周报投递异常，需人工确认']
+                state = store.load_state()
                 state["last_weekly_push_ts"] = time.time()
                 if push_errors:
                     state["last_weekly_push_error"] = "; ".join(push_errors)[:600]
@@ -702,6 +975,7 @@ async def run_weekly_once(push: bool = False, trigger: str = "manual") -> Dict[s
             state = store.load_state()
             state['last_weekly_error'] = str(exc)[:160] if isinstance(exc, RuntimeError) else type(exc).__name__
             if trigger == 'auto':
+                state['weekly_retry_period'] = period
                 state['weekly_failures'] = 1 + (state.get('weekly_failures', 0) if state.get('weekly_failure_date') == today.isoformat() else 0)
                 state['weekly_failure_date'] = today.isoformat()
                 state['last_weekly_failure_ts'] = time.time()
@@ -846,6 +1120,14 @@ def _render_alert_text(report: Dict[str, Any]) -> str:
 
 
 _ALERT_BACKOFF_SECONDS = (60, 300, 900, 1800)
+_ALERT_TTL = timedelta(hours=24)
+
+
+def _alert_expiry(value, now):
+    stamp = sources._parse_dt(value)
+    if not stamp or stamp > now + timedelta(minutes=5):
+        return '时间无效'
+    return '快讯已过期' if now - stamp >= _ALERT_TTL else ''
 
 
 async def check_alerts_once(cfg: Any = None, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -882,12 +1164,34 @@ async def check_alerts_once(cfg: Any = None, now: Optional[datetime] = None) -> 
             outbox = alert_state["outbox"]
             failed = alert_state["failed"]
 
+            # Do not let a long outage turn yesterday's queue into new alerts.
+            for key, rec in list(pending.items()):
+                if _alert_expiry(rec.get('queued_at'), now):
+                    checked[key] = now.isoformat()
+                    pending.pop(key)
+                    errors.append('快讯待判定候选超期或时间无效')
+            for item in list(qualified):
+                src = (item.get('official_sources') or [{}])[0]
+                if _alert_expiry(item.get('queued_at') or src.get('published'), now):
+                    qualified.remove(item)
+                    checked[store.official_fingerprint(src.get('url'), src.get('title'))] = now.isoformat()
+                    errors.append('快讯候选超期或时间无效')
+            for entry in list(outbox):
+                reason = _alert_expiry((entry.get('report') or {}).get('generated_at'), now)
+                if reason:
+                    entry.update(reason=reason, last_error=reason)
+                    failed.append(entry)
+                    outbox.remove(entry)
+                    errors.append(reason)
+            store.save_alert_state(alert_state)
+
             async def deliver_outbox() -> None:
                 for entry in list(outbox):
                     if float(entry.get("next_try_ts") or 0) > scan_started_ts:
                         continue
                     targets = list(entry.get("targets") or [])
                     if not targets:
+                        entry.update(reason='无目标', last_error='无目标')
                         failed.append(entry)
                         outbox.remove(entry)
                         errors.append("快讯目标为空，转待人工处理")
@@ -898,21 +1202,26 @@ async def check_alerts_once(cfg: Any = None, now: Optional[datetime] = None) -> 
                         if _alert_quiet(now + timedelta(seconds=time.monotonic() - started), cfg):
                             return
                         if target not in chat_keys(cfg, "daily"):
-                            entry_errors.append("目标已取消订阅")
+                            entry_errors.append('订阅已取消')
+                            entry['targets'].remove(target)
+                            entry['cancelled'] = int(entry.get('cancelled', 0)) + 1
+                            store.save_alert_state(alert_state)
                             continue
                         try:
-                            errs = await asyncio.wait_for(push_report(entry["report"], cfg, keys=[target]), timeout=60)
+                            errs = await asyncio.wait_for(_push_queued(entry, cfg, target,
+                                lambda: store.save_alert_state(alert_state)), timeout=60)
                         except Exception as exc:  # noqa: BLE001
-                            errs = [type(exc).__name__]
+                            errs = [_delivery_reason(exc)]
                         if errs:
-                            entry_errors.append("快讯目标投递失败")
+                            entry_errors.append(_delivery_reason(error_text=str(errs[-1])))
                         else:
                             entry["targets"].remove(target)
                             if entry["targets"]:
                                 store.save_alert_state(alert_state)
                     entry["attempts"] = int(entry.get("attempts") or 0) + 1
                     if entry["targets"]:
-                        entry["last_error"] = "; ".join(entry_errors)[:400]
+                        entry['reason'] = next((r for r in entry_errors if r != '订阅已取消'), '投递失败')
+                        entry["last_error"] = "; ".join(dict.fromkeys(entry_errors))[:400]
                         idx = min(int(entry["attempts"]) - 1, len(_ALERT_BACKOFF_SECONDS) - 1)
                         entry["next_try_ts"] = scan_started_ts + _ALERT_BACKOFF_SECONDS[idx]
                         errors.extend(entry_errors)
@@ -920,6 +1229,11 @@ async def check_alerts_once(cfg: Any = None, now: Optional[datetime] = None) -> 
                             failed.append(entry)
                             outbox.remove(entry)
                             plugin.logger.warning("[ai_daily] 快讯重试耗尽，未送达目标已保留待处理")
+                    elif entry.get('cancelled'):
+                        entry.update(reason='订阅已取消', last_error='订阅已取消')
+                        failed.append(entry)
+                        outbox.remove(entry)
+                        errors.append('订阅已取消')
                     else:
                         outbox.remove(entry)
                         for fp in entry.get("fingerprints") or []:
@@ -955,13 +1269,14 @@ async def check_alerts_once(cfg: Any = None, now: Optional[datetime] = None) -> 
                                                           source_starts=starts)
             except Exception as exc:
                 official = []
-                failed_sources.append(type(exc).__name__)
+                failed_sources.extend(starts)
             else:
                 failed_ids = {v.split(':')[0] for v in failed_sources}
                 for name in starts:
                     if name not in failed_ids:
                         cursors[name] = scan_started_ts
             state['last_alert_source_errors'] = failed_sources
+            alert_state['source_pending'] = sorted({v.partition(':')[0] for v in failed_sources})
             queued_in_outbox = {
                 fp for entry in outbox + failed for fp in (entry.get("fingerprints") or [])
             }
@@ -1034,7 +1349,7 @@ async def check_alerts_once(cfg: Any = None, now: Optional[datetime] = None) -> 
                                 pending[key] = rec
                                 errors.append(f"快讯 A{idx} 未判定，保留候选")
                         for fp, item in qualified_by_fp.items():
-                            pending.pop(fp, None)
+                            item['queued_at'] = pending.pop(fp)['queued_at']
                             qualified.append(item)
                         state["last_alert_model_ok_ts"] = scan_started_ts
                 store.save_alert_state(alert_state)
@@ -1055,7 +1370,7 @@ async def check_alerts_once(cfg: Any = None, now: Optional[datetime] = None) -> 
                     "trigger": "alert",
                     "model_group": str(alert_state.get("last_model_group") or ""),
                     "headline": report_mod._short(headline, 62),
-                    "overview": f"官方来源刚发布 · {now:%m-%d %H:%M} · 尚未与腾讯研究院 AI 速递对照",
+                    "overview": f"官方来源刚发布 · {now:%m-%d %H:%M} · 官方一手独立成立，不等待二手日报对照",
                     "items": batch,
                     "official": batch,
                     "tencent_only": [],
@@ -1071,7 +1386,7 @@ async def check_alerts_once(cfg: Any = None, now: Optional[datetime] = None) -> 
                     report["card_files"] = [str(p.relative_to(store.data_dir())) for p in paths]
                     report["card_file"] = report["card_files"][0] if report["card_files"] else ""
                 except Exception as exc:  # noqa: BLE001
-                    errors.append(f"alert card: {type(exc).__name__}: {exc}")
+                    errors.append('卡片异常')
                 store.save_alert_report(report)
                 targets = chat_keys(cfg, "daily")
                 if not targets:
@@ -1102,7 +1417,7 @@ async def check_alerts_once(cfg: Any = None, now: Optional[datetime] = None) -> 
             store.save_alert_state(alert_state)
             final_error = "; ".join(errors)
             if not final_error and outbox:
-                final_error = str(outbox[0].get("last_error") or "")
+                final_error = _delivery_reason(error_text=str(outbox[0].get('reason') or ''))
             state.update(
                 last_alert_checked_at=now.isoformat(),
                 last_alert_error=final_error[:600],
@@ -1127,7 +1442,7 @@ async def check_alerts_once(cfg: Any = None, now: Optional[datetime] = None) -> 
                 "outbox": len(outbox),
             }
         except Exception as exc:  # noqa: BLE001
-            err = f"{type(exc).__name__}: {exc}"
+            err = '快讯状态读写或扫描异常'
             state = store.load_state()
             state.update(last_alert_attempt_ts=scan_started_ts, last_alert_error=err[:600])
             store.save_state(state)
@@ -1186,20 +1501,8 @@ async def daily_loop() -> None:
                 and bool(getattr(plugin, "is_enabled", False))
             ):
                 now = datetime.now(TZ)
-                today = now.date().isoformat()
-                state = store.load_state()
-                if now.isoweekday() == int(cfg.WEEKLY_WEEKDAY):
-                    scheduled_weekly = now.replace(
-                        hour=int(cfg.WEEKLY_HOUR), minute=int(cfg.WEEKLY_MINUTE), second=0, microsecond=0
-                    )
-                    last_fail = float(state.get("last_weekly_failure_ts") or 0)
-                    if (
-                        now >= scheduled_weekly
-                        and state.get("last_weekly_run_date") != today
-                        and (state.get('weekly_failure_date') != today or
-                             (state.get('weekly_failures', 0) < 3 and time.time() - last_fail >= 1800))
-                    ):
-                        await run_weekly_once(push=bool(getattr(cfg, "WEEKLY_AUTO_PUSH", True)), trigger="auto")
+                if _weekly_due(cfg, now, store.load_state()):
+                    await run_weekly_once(trigger='auto', scheduled=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001

@@ -6,12 +6,21 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, wait
+from threading import Lock
+from time import monotonic, time
 import gzip
 import html as html_lib
 import json
+import random
 import re
+import socket
+import ssl
+import urllib.error
 import urllib.parse
 import urllib.request
+from http.client import IncompleteRead, RemoteDisconnected
 from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -148,9 +157,9 @@ def _parse_rss(xml_text: str, source_id: str, source_name: str, vendor: str) -> 
 def _fetch_rss(source: Dict[str, Any], now: datetime, cfg: Any, since: Optional[datetime] = None) -> List[Dict[str, Any]]:
     xml_text = _http_get_text(source["url"], timeout=cfg.FETCH_TIMEOUT)
     items = _parse_rss(xml_text, source["id"], source["name"], source.get("vendor", ""))
+    if not items or not any(it.get('published') for it in items):
+        raise ValueError('RSS 缺少可用条目或发布日期')
     if source['id'] == 'meta':
-        if not items:
-            raise ValueError('Meta 新闻订阅为空')
         items = [x for x in items if x['url'].startswith('https://about.fb.com/news/') and
                  re.search(r'\b(?:AI|Llama|Muse|models?|agents?|reasoning)\b', x['title']+' '+x['summary'], re.I)]
     return [it for it in items if _inside_window(_parse_dt(it.get("published")), now, cfg.LOOKBACK_HOURS, since)]
@@ -281,23 +290,80 @@ def _parse_minimax_page(url: str, html_text: str, published: str) -> Optional[Di
     if not title:
         return None
     summary = clean_text(meta.get("og:description") or meta.get("description") or "")
+    # sitemap 的 lastmod 是“站点最后修改时间”，MiniMax 的旧文章会被站点
+    # 改版/迁移整体刷新为今天；不能把它当发布时间。优先读文章页 JSON-LD 的
+    # datePublished（转义/未转义两种内嵌形式），其次读可见的 <time>。
+    actual_published = ""
+    for pattern in (
+        r'"datePublished"\s*:\s*"([^"]+)"',
+        r'\\"datePublished\\"\s*:\s*\\"([^\\"]+)\\"',
+        r'''<time\b[^>]*\bdatetime\s*=\s*["']([^"']+)["']''',
+        r'<time[^>]*>\s*(\d{4}-\d{2}-\d{2})\s*</time>',
+    ):
+        match = re.search(pattern, html_text, re.I)
+        if match:
+            parsed = _parse_dt(match.group(1))
+            if parsed is not None:
+                actual_published = parsed.isoformat()
+                break
+    if not actual_published:
+        # 没有可核验的发布时间就不发，绝不能用 lastmod 冒充 newly published。
+        return None
     return {
         "source_id": "minimax",
         "source_name": "MiniMax 官方研究/新闻",
         "vendor_hint": "MiniMax",
         "title": title,
         "url": url,
-        "published": published,
+        "published": actual_published,
         "summary": summary[:1800],
         "platform": "MiniMax 官方",
     }
 
 
+_MINIMAX_BATCH = 12
+_MINIMAX_LIMIT = 36
+_MINIMAX_CACHE = OrderedDict()
+_MINIMAX_VISITS = OrderedDict()
+_MINIMAX_LOCK = Lock()
+_MINIMAX_POOL = ThreadPoolExecutor(max_workers=3, thread_name_prefix='mini-news')
+
+
 def _fetch_minimax(source: Dict[str, Any], now: datetime, cfg: Any, since: Optional[datetime] = None,
                    failures: Optional[List[str]] = None) -> List[Dict[str, Any]]:
+    deadline = monotonic() + min(45, max(5, cfg.FETCH_TIMEOUT * 3))
     xml_text = _http_get_text(source["url"], timeout=cfg.FETCH_TIMEOUT)
     root = ET.fromstring(xml_text)
-    rows: List[Tuple[str, str]] = []
+    def warn(reason):
+        marker = 'minimax:' + reason
+        if failures is not None and marker not in failures:
+            failures.append(marker)
+
+    origin = urllib.parse.urlsplit(source['url']).netloc.lower()
+    rows = {}
+    if root.tag.split('}')[-1].lower() == 'sitemapindex':
+        children = list(dict.fromkeys((el.text or '').strip() for el in root.iter()
+                                      if el.tag.split('}')[-1].lower() == 'loc'))
+        if len(children) > 4 or not children:
+            warn('子站点地图未覆盖')
+        for child in children[:4]:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                warn('超时')
+                break
+            if not child.startswith('https://' + origin + '/') or re.search(r'[\s\\]', child):
+                warn('链接')
+                continue
+            try:
+                sub = ET.fromstring(_http_get_text(child, timeout=min(cfg.FETCH_TIMEOUT, remaining)))
+                if sub.tag.split('}')[-1].lower() != 'urlset':
+                    warn('子站点地图未覆盖')
+                    continue
+                root.append(sub)
+            except Exception:
+                warn('子站点地图未覆盖')
+    elif root.tag.split('}')[-1].lower() != 'urlset':
+        warn('解析')
     for el in root.iter():
         if str(el.tag).split("}")[-1].lower() != "url":
             continue
@@ -309,28 +375,83 @@ def _fetch_minimax(source: Dict[str, Any], now: datetime, cfg: Any, since: Optio
                 loc = ch.text.strip()
             elif tag == "lastmod" and ch.text:
                 lastmod = ch.text.strip()
-        if not loc or not lastmod or ("/blog/" not in loc and "/news/" not in loc):
+        if not loc or ("/blog/" not in loc and "/news/" not in loc):
             continue
-        if not _inside_window(_parse_dt(lastmod), now, cfg.LOOKBACK_HOURS, since):
-            continue
-        rows.append((loc, lastmod))
-    out: List[Dict[str, Any]] = []
-    rows.sort(key=lambda row: row[1], reverse=True)
-    if failures is not None and len(rows) > 12:
-        failures.append('minimax:截断')
-    for loc, lastmod in rows[:12]:
         try:
-            page = _http_get_text(loc, timeout=cfg.FETCH_TIMEOUT)
-            it = _parse_minimax_page(loc, page, lastmod)
-            if it:
-                out.append(it)
-            elif failures is not None:
-                failures.append('minimax:解析')
-        except Exception:
-            if failures is not None:
-                failures.append('minimax:正文')
+            parts = urllib.parse.urlsplit(loc)
+        except ValueError:
+            warn('链接')
             continue
-    return out
+        if (parts.scheme != 'https' or parts.netloc.lower() != origin or parts.username is not None
+                or re.search(r'[\s\\]', loc) or not re.search(r'/(blog|news)/[^/]', parts.path)):
+            warn('链接')
+            continue
+        changed = _parse_dt(lastmod)
+        if changed and not _inside_window(changed, now, cfg.LOOKBACK_HOURS, since, len(lastmod) == 10):
+            continue
+        # No lastmod is not proof of age: verify the article rather than silently drop it.
+        loc = parts._replace(fragment='', query='', path=parts.path.rstrip('/')).geturl()
+        rank = changed.timestamp() if changed else 0
+        if loc not in rows or rows[loc][0] < rank:
+            rows[loc] = (rank, lastmod)
+
+    found, pending = {}, []
+    ordered = sorted(rows, key=lambda url: rows[url][0], reverse=True)
+    with _MINIMAX_LOCK:
+        for loc in ordered:
+            key = (loc, rows[loc][1])
+            cached = _MINIMAX_CACHE.get(key)
+            if cached and monotonic() - cached[0] < 1800:
+                found[loc] = dict(cached[1])
+            else:
+                pending.append(key)
+        # A broken first batch must not permanently starve the unseen tail.
+        pending.sort(key=lambda key: _MINIMAX_VISITS.get(key, 0))
+
+    def fetch(key):
+        loc, lastmod = key
+        try:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return key, None, '超时'
+            page = _http_get_text(loc, timeout=min(cfg.FETCH_TIMEOUT, remaining))
+            it = _parse_minimax_page(loc, page, lastmod)
+            return key, it, '解析'
+        except Exception:
+            return key, None, '正文'
+
+    # Cache successfully parsed pages (including old articles), never failures.
+    # On the next overlapping scan the budget goes to the unvisited tail.
+    if len(pending) > _MINIMAX_LIMIT:
+        warn('截断')
+    for start in range(0, min(len(pending), _MINIMAX_LIMIT), _MINIMAX_BATCH):
+        batch = pending[start:min(start + _MINIMAX_BATCH, _MINIMAX_LIMIT)]
+        with _MINIMAX_LOCK:
+            for key in batch:
+                _MINIMAX_VISITS[key] = monotonic()
+                _MINIMAX_VISITS.move_to_end(key)
+                if len(_MINIMAX_VISITS) > 512:
+                    _MINIMAX_VISITS.popitem(last=False)
+        futures = [_MINIMAX_POOL.submit(fetch, key) for key in batch]
+        done, late = wait(futures, timeout=max(0, deadline - monotonic()))
+        for future in done:
+            key, item, reason = future.result()
+            if not item:
+                warn(reason)
+                continue
+            found[key[0]] = item
+            with _MINIMAX_LOCK:
+                _MINIMAX_CACHE[key] = (monotonic(), dict(item))
+                _MINIMAX_CACHE.move_to_end(key)
+                if len(_MINIMAX_CACHE) > 512:
+                    _MINIMAX_CACHE.popitem(last=False)
+        if late:
+            for future in late:
+                future.cancel()
+            warn('超时')
+            break
+    return [found[url] for url in ordered if url in found and
+            _inside_window(_parse_dt(found[url]['published']), now, cfg.LOOKBACK_HOURS, since)]
 
 
 _SEED_CACHE: Dict[Tuple[str, str], Dict[str, Any]] = {}
@@ -660,51 +781,152 @@ def _rank_entries(items: List[Dict[str, Any]], max_n: int) -> List[Dict[str, Any
     return sorted(items, key=score, reverse=True)[:max_n]
 
 
+def _source_error(exc):
+    """Only fixed labels leave the fetcher. Do not log transport exception text."""
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 429:
+            return 'HTTP限流', True
+        if exc.code in (404, 410):
+            return 'HTTP地址失效', False
+        if exc.code == 408:
+            return '请求超时', True
+        if 500 <= exc.code < 600:
+            return 'HTTP服务异常', exc.code in (500, 502, 503, 504, 524)
+        return 'HTTP请求异常', False
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return 'TLS证书验证失败', False
+    if isinstance(reason, ssl.SSLEOFError) or 'EOF occurred in violation of protocol' in str(reason):
+        return 'TLS连接中断', True
+    if isinstance(reason, ssl.SSLError):
+        return 'TLS异常', False
+    if isinstance(reason, socket.gaierror):
+        return 'DNS解析失败', True
+    if isinstance(reason, TimeoutError):
+        return '请求超时', True
+    if isinstance(reason, (ConnectionResetError, RemoteDisconnected, IncompleteRead, BrokenPipeError)):
+        return '连接重置', True
+    if isinstance(reason, (ValueError, ET.ParseError, gzip.BadGzipFile)):
+        return '解析失败', False
+    if isinstance(exc, urllib.error.URLError) or isinstance(reason, ConnectionError):
+        return '网络异常', True
+    return '采集异常', False
+
+
+def _retry_after(exc):
+    if not isinstance(exc, urllib.error.HTTPError) or exc.code not in (429, 503):
+        return 0
+    value = str((exc.headers or {}).get('Retry-After', '')).strip()
+    try:
+        if value.isascii() and value.isdigit():
+            return min(int(value), 253_402_300_799)
+        when = parsedate_to_datetime(value)
+        return max(0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (ValueError, OverflowError, TypeError):
+        return 0
+
+
+_SOURCE_COOLDOWNS = {}
+_SOURCE_GATE = None
+
+
+async def _fetch_one(source, now, cfg, since, issues):
+    kind = source['kind']
+    if kind == 'md':
+        return await _fetch_md_source(source, now, cfg, since)
+    if kind == 'minimax':
+        local = []
+        try:
+            result = await asyncio.wait_for(
+                asyncio.to_thread(_fetch_minimax, source, now, cfg, since, local),
+                timeout=min(45, max(5, cfg.FETCH_TIMEOUT * 3)) + 1,
+            )
+        except TimeoutError:
+            issues.append('minimax:超时')
+            return []
+        issues.extend(local)
+        return result
+    if kind == 'seed':
+        return await asyncio.to_thread(_fetch_seed, source, now, cfg, since, issues)
+    fetch = {'rss': _fetch_rss, 'anthropic': _fetch_anthropic, 'kimi': _fetch_kimi, 'ernie': _fetch_ernie}[kind]
+    return await asyncio.to_thread(fetch, source, now, cfg, since)
+
+
+async def _scan_one(source, now, cfg, since, gate):
+    name = source['id']
+    active_seconds = 0.0
+    attempts = 0
+    got = []
+    while True:
+        issues = []
+        try:
+            async with gate:
+                deadline, error = _SOURCE_COOLDOWNS.get(name, (0, ''))
+                if deadline > time():
+                    issues.append(name + ':' + error)
+                    break
+                _SOURCE_COOLDOWNS.pop(name, None)
+                attempts += 1
+                started = monotonic()
+                try:
+                    got = await _fetch_one(source, now, cfg, since, issues)
+                finally:
+                    active_seconds += monotonic() - started
+            error = ('请求超时' if 'minimax:超时' in issues else '采集不完整') if issues else ''
+            break
+        except Exception as exc:
+            error, retry = _source_error(exc)
+            delay = _retry_after(exc)
+            if delay:
+                _SOURCE_COOLDOWNS[name] = (time() + delay, error)
+        if not retry or attempts >= 3 or delay > 15:
+            issues = [name + ':' + error]
+            break
+        # Let other sources run during backoff. Long Retry-After defers to a later scan.
+        await asyncio.sleep(max(delay, random.uniform(3, 5) if attempts == 1 else random.uniform(10, 15)))
+    sample = dict(id=name, ok=not issues, error=error, attempts=attempts,
+                  ms=round(1000 * active_seconds))
+    if name in _SOURCE_COOLDOWNS:
+        sample['retry_at'] = _SOURCE_COOLDOWNS[name][0]
+    return got, issues, sample
+
+
 async def collect_official(cfg: Any, now: Optional[datetime] = None, since: Optional[datetime] = None,
                            *, failed_sources: Optional[List[str]] = None,
                            source_starts: Optional[Dict[str, datetime]] = None) -> List[Dict[str, Any]]:
     now = now or datetime.now(TZ)
     results: List[Dict[str, Any]] = []
-    default_since = since
-    for source in OFFICIAL_SOURCES:
-        since = (source_starts or {}).get(source['id'], default_since)
-        got: List[Dict[str, Any]] = []
-        last_exc: Optional[Exception] = None
-        for attempt in range(3):
-            try:
-                if source["kind"] == "rss":
-                    got = await asyncio.to_thread(_fetch_rss, source, now, cfg, since)
-                elif source["kind"] == "anthropic":
-                    got = await asyncio.to_thread(_fetch_anthropic, source, now, cfg, since)
-                elif source["kind"] == "md":
-                    got = await _fetch_md_source(source, now, cfg, since)
-                elif source["kind"] == "kimi":
-                    got = await asyncio.to_thread(_fetch_kimi, source, now, cfg, since)
-                elif source["kind"] == "minimax":
-                    got = await asyncio.to_thread(_fetch_minimax, source, now, cfg, since, failed_sources)
-                elif source["kind"] == "seed":
-                    got = await asyncio.to_thread(_fetch_seed, source, now, cfg, since, failed_sources)
-                elif source["kind"] == "ernie":
-                    got = await asyncio.to_thread(_fetch_ernie, source, now, cfg, since)
-                else:
-                    got = []
-                last_exc = None
-                break
-            except Exception as exc:  # noqa: BLE001
-                last_exc = exc
-                if attempt < 2:
-                    await asyncio.sleep(1.5 * (attempt + 1))
-        if last_exc is not None:
-            if failed_sources is not None:
-                failed_sources.append(source['id'])
-            try:
-                from .plugin import plugin
-                plugin.logger.warning(
-                    f"[ai_daily] 官方源 {source['id']} 抓取失败（已重试）: {type(last_exc).__name__}: {last_exc}"
-                )
-            except Exception:
-                pass
+    global _SOURCE_GATE
+    try:
+        from .source_stats import cooldowns
+        for name, until in cooldowns().items():
+            if until > _SOURCE_COOLDOWNS.get(name, (0, ''))[0]:
+                _SOURCE_COOLDOWNS[name] = (until, 'HTTP限流')
+    except Exception:
+        pass
+    loop = asyncio.get_running_loop()
+    if _SOURCE_GATE is None or _SOURCE_GATE[0] is not loop:
+        _SOURCE_GATE = (loop, asyncio.Semaphore(3))
+    scans = await asyncio.gather(*(_scan_one(source, now, cfg,
+        (source_starts or {}).get(source['id'], since), _SOURCE_GATE[1]) for source in OFFICIAL_SOURCES))
+    for got, issues, sample in scans:
+        if failed_sources is not None:
+            failed_sources.extend(issues)
         results.extend(got)
+    try:
+        from .source_stats import record
+        samples = [sample for _, _, sample in scans if sample['attempts']]
+        if samples:
+            record(samples)
+    except Exception:
+        pass  # Optional telemetry must not invalidate collected evidence.
+    try:
+        from .plugin import plugin
+        for _, issues, sample in scans:
+            if issues and sample['attempts']:
+                plugin.logger.warning(f"[ai_daily] 官方源 {sample['id']} 抓取失败：{sample['error']}，尝试 {sample['attempts']} 次")
+    except Exception:
+        pass
     results = _dedupe_entries(results)
     # Alerts buffer before limiting model input. The daily cap must not drop events.
     if failed_sources is None:

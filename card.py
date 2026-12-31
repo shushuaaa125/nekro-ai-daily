@@ -996,11 +996,11 @@ def render_cards(report: Dict[str, Any], data_dir: Path) -> List[Path]:
             date_line = date_str
     draw.text((M, 183), date_line, font=_font(24), fill="#A8BFBA")
     subtitle = (
-        "一周回顾 / 按模型厂商分组 / 腾讯研究院对照"
+        "一周回顾 / 按模型厂商分组 / 官方来源优先"
         if is_weekly
-        else "官方刚发布 · 快讯 · 尚未与腾讯研究院对照"
+        else "官方一手 · 即时快讯"
         if is_alert
-        else "新模型 / 能力升级 / 厂商官方发布  ×  腾讯研究院 AI 速递对照"
+        else "新模型 / 能力升级 / 官方一手 · 腾讯研究院仅作二手线索"
     )
     draw.text((M + 4, 228), subtitle, font=_font(18), fill="#7F9A98")
 

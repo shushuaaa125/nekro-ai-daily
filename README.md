@@ -61,7 +61,7 @@
 
 - [OpenAI News](https://openai.com/news/) · [Google DeepMind](https://deepmind.google/blog/) · [Anthropic News](https://www.anthropic.com/news)
 - [Meta Newsroom](https://about.fb.com/news/) · [Microsoft Research](https://www.microsoft.com/en-us/research/blog/) · [DeepSeek 更新日志](https://api-docs.deepseek.com/zh-cn/updates/)
-- [阿里云百炼](https://help.aliyun.com/zh/model-studio/newly-released-models) · [Kimi](https://www.kimi.com/blog) · [MiniMax](https://www.minimaxi.com/)
+- [阿里云百炼](https://help.aliyun.com/zh/model-studio/newly-released-models) · [Kimi](https://www.kimi.com/blog) · [MiniMax](https://www.minimax.cn/)
 - [智谱开放平台](https://docs.bigmodel.cn/cn/update/new-releases) · [字节跳动 Seed](https://seed.bytedance.com/) · [百度 ERNIE](https://ernie.baidu.com/research)
 
 </details>

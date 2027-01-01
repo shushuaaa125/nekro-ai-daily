@@ -12,8 +12,8 @@ class MiniMaxCoverage(unittest.TestCase):
     def setUp(self):
         self.now = datetime(2026, 12, 29, 12, tzinfo=sources.TZ)
         self.cfg = SimpleNamespace(LOOKBACK_HOURS=48, FETCH_TIMEOUT=2)
-        self.origin = 'https://www.minimaxi.com'
-        self.source = {'id': 'minimax', 'kind': 'minimax', 'url': self.origin + '/sitemap.xml'}
+        self.origin = 'https://www.minimax.cn'
+        self.source = next(s for s in sources.OFFICIAL_SOURCES if s['id'] == 'minimax')
         self.urls = [self.origin + '/blog/' + str(i) for i in range(42)]
         self.pages = {}
         self.seen = []
@@ -35,6 +35,17 @@ class MiniMaxCoverage(unittest.TestCase):
         result = sources._fetch_minimax(self.source, self.now, self.cfg, failures=errors)
         return [item['url'] for item in result], errors
 
+    def test_live_source_matches_official_article_host(self):
+        self.assertEqual(self.source['url'], self.origin + '/sitemap.xml')
+        urls = [self.origin + '/blog/model', self.origin + '/news/launch']
+        self.pages[self.source['url']] = self.sitemap(urls)
+        self.assertEqual(self.scan(), (urls, []))
+
+    def test_old_articles_are_not_reported_as_link_failures(self):
+        self.pages[self.source['url']] = self.sitemap(self.urls[:19]).replace('2026-12-29', '2026-12-04')
+        self.assertEqual(self.scan(), ([], []))
+        self.assertEqual(self.seen, [self.source['url']])
+
     def test_cross_batch_and_dedupe(self):
         self.pages[self.source['url']] = self.sitemap(self.urls[:25] + [self.urls[0] + '/#title'])
         self.assertEqual(self.scan(), (self.urls[:25], []))
@@ -55,7 +66,7 @@ class MiniMaxCoverage(unittest.TestCase):
 
     def test_child_sitemap_and_offsite_rejection(self):
         child = self.origin + '/child.xml'
-        offsite = 'https://www.minimaxi.com.invalid/blog/a'
+        offsite = 'https://www.minimax.cn.invalid/blog/a'
         self.pages[self.source['url']] = f'<sitemapindex><sitemap><loc>{child}</loc></sitemap></sitemapindex>'
         self.pages[child] = self.sitemap([offsite, self.urls[1]])
         self.assertEqual(self.scan(), ([self.urls[1]], ['minimax:链接']))

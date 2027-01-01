@@ -760,7 +760,7 @@ OFFICIAL_SOURCES: List[Dict[str, Any]] = [
     {"id": "aliyun", "kind": "md", "name": "阿里云百炼 · 模型上架与更新", "vendor": "阿里云百炼 / 各模型厂商", "url": "https://help.aliyun.com/zh/model-studio/newly-released-models.md"},
     {"id": "msr", "kind": "rss", "name": "Microsoft Research Blog", "vendor": "Microsoft Research", "url": "https://www.microsoft.com/en-us/research/feed/"},
     {"id": "kimi", "kind": "kimi", "name": "Kimi 研究博客", "vendor": "月之暗面 Kimi", "url": "https://www.kimi.com/blog"},
-    {"id": "minimax", "kind": "minimax", "name": "MiniMax 官方研究/新闻", "vendor": "MiniMax", "url": "https://www.minimaxi.com/sitemap.xml"},
+    {"id": "minimax", "kind": "minimax", "name": "MiniMax 官方研究/新闻", "vendor": "MiniMax", "url": "https://www.minimax.cn/sitemap.xml"},
     {"id": "zhipu", "kind": "md", "name": "智谱AI开放文档 · 模型与产品发布记录", "vendor": "智谱", "url": "https://docs.bigmodel.cn/cn/update/new-releases.md"},
     {"id": "seed", "kind": "seed", "name": "字节跳动 Seed 官方博客", "vendor": "字节跳动 Seed", "url": "https://seed.bytedance.com/sitemap.xml"},
     {"id": "ernie", "kind": "ernie", "name": "百度 ERNIE Research 官方", "vendor": "百度 · 文心", "url": "https://ernie.baidu.com/research"},
